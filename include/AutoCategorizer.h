@@ -25,6 +25,10 @@ public:
     int MergeRules(const std::map<std::string, std::string>& incoming);
 
     IoResult Load(const std::filesystem::path& filepath);   // missing file = defaults
+    // The same JSON as the file, as text (encrypted per login since 2.1). Bad text keeps the
+    // current rules and reports why.
+    std::string Serialize() const;
+    IoResult Deserialize(const std::string& text);
     IoResult Save(const std::filesystem::path& filepath) const;
 
     // A sensible default keyword for "Remember this": the first word of 3+ letters.

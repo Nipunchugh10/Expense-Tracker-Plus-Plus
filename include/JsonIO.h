@@ -60,6 +60,8 @@ namespace JsonIO {
                                     const AutoCategorizer& categorizer, const Date& today);
     IoResult SaveFullBackup(const ExpenseTracker& tracker, const Settings& settings, const AutoCategorizer& categorizer,
                             const Date& today, const std::filesystem::path& filepath);
+    // Same as LoadBackupFile, from text already in memory (a decrypted backup).
+    IoResult ParseBackupText(std::string text, LedgerData& out, LoadReport& report, BackupExtras& extras);
     // Accepts a full backup or any plain ledger file. Never throws.
     IoResult LoadBackupFile(const std::filesystem::path& filepath, LedgerData& out, LoadReport& report,
                             BackupExtras& extras);

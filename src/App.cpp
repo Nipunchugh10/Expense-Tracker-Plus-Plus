@@ -2,15 +2,22 @@
 #include "AppInfo.h"
 #include "CsvIO.h"
 #include "JsonIO.h"
+#include "Migration.h"
 #include "Paths.h"
+#include "SecureFile.h"
+#include <fstream>
+#include "Vault.h"
 #include "UiHelpers.h"
 #include "Utils.h"
 #include "Validation.h"
 #include "imgui.h"
+#include "imgui_internal.h"   // ClosePopupToLevel (Lock closes every open window)
 #include "misc/cpp/imgui_stdlib.h"
 #include <GLFW/glfw3.h>
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <thread>
 
 namespace fs = std::filesystem;
@@ -23,6 +30,14 @@ constexpr int kHardBackfillCap = 50000;
 App::App() {
     ctx.tracker = &tracker;
     ctx.categorizer = &categorizer;
+    ctx.goToTab = [this](AppTab tab) { requestedTab = static_cast<int>(tab); };
+#ifdef ETP_SCREENSHOT_HOOK
+    // Development builds only (CMake option ETP_SCREENSHOT_HOOK, off by default).
+    if (const char* shot = std::getenv("ETP_SHOT_TAB")) {
+        int tab = std::atoi(shot);
+        if (tab >= 0 && tab < static_cast<int>(AppTab::Count)) requestedTab = tab;
+    }
+#endif
     ctx.defer = [this](std::function<bool(ExpenseTracker&)> fn) {
         Queue([this, fn]() {
             if (!MutationsAllowed()) return;
@@ -40,7 +55,8 @@ App::App() {
     };
     ctx.status = [this](StatusLevel level, const std::string& msg) { SetStatus(level, msg); };
     ctx.requestRecurringGeneration = [this]() { Queue([this]() { RequestRecurringGeneration(true); }); };
-    ctx.requestReset = [this]() { Queue([this]() { DoReset(); }); };
+    ctx.openAddTransaction = [this]() { expensesTab.OpenAdd(ctx); };
+    ctx.openExchangeRates = [this]() { openRates = true; };
     ctx.saveCategorizer = [this]() { SaveCategorizer(); };
 }
 
@@ -53,24 +69,23 @@ void App::Init(GLFWwindow* w) {
 
     IoResult s = settings.Load(Paths::SettingsFile());
     ThemeManager::ApplyTheme(ThemeManager::ThemeFromName(settings.theme));
-
-    IoResult c = categorizer.Load(Paths::CategoryRulesFile());
-
-    std::error_code ec;
-    const bool ledgerExisted = fs::exists(Paths::LedgerFile(), ec);
-    LoadLedger();
-    // First run on this computer: greet the user instead of an empty dashboard.
-    if (!ledgerExisted && !loadFailed && !settings.welcomeCompleted) {
-        showWelcome = true;
-        welcomeHasData = false;
-    }
-    if (!migration.empty()) SetStatus(StatusLevel::Info, migration);
     if (!s.ok) SetStatus(StatusLevel::Warning, s.message);
-    if (!c.ok) SetStatus(StatusLevel::Warning, c.message);
 
-    lastDay = Date::Today();
-    if (!saveBlocked) RequestRecurringGeneration(false);
-    if (settings.syncRatesOnLaunch && !saveBlocked) StartRateSync(false);
+    // Nothing personal is loaded until someone logs in (release 2.1).
+    accounts = std::make_unique<AccountStore>(Paths::AccountsDir());
+    anyAccounts = accounts->HasAnyAccount();
+    std::error_code ec;
+    const bool plainData = fs::exists(Paths::LedgerFile(), ec);
+    if (!anyAccounts && plainData) {
+        // First start after updating from 2.0.x: the existing data must be protected first.
+        auth.Show(AuthScreen::Page::Protect);
+        auth.hasOldCopy = !Paths::OldAppDataCopy().empty();
+        auth.protectNote = migration.empty() ? "Your existing data will move into the login you create now."
+                                             : "Your existing data (" + migration + ") will move into the login you create now.";
+    } else {
+        auth.Show(anyAccounts ? AuthScreen::Page::Login : AuthScreen::Page::Choose);
+        if (!migration.empty()) SetStatus(StatusLevel::Info, migration);
+    }
 }
 
 void App::StartRateSync(bool userInitiated) {
@@ -98,6 +113,7 @@ void App::PollRateSync() {
     RateSync::Result r = std::move(rateSync->result);
     bool user = rateSyncUserInitiated;
     rateSync.reset();
+    if (!IsUnlocked()) return;   // locked while downloading: nothing to apply the rates to
 
     // A background result never hides an important message from startup.
     bool mayReplace = user || statusTimer <= 0.0f ||
@@ -130,8 +146,7 @@ void App::PreFrame() {
 }
 
 bool App::SaveBeforeExit(std::string& error) {
-    if (!tracker.HasChanges() || saveBlocked) return true;
-    if (showWelcome && !welcomeHasData) return true;   // user has not chosen how to start yet
+    if (!IsUnlocked() || !tracker.HasChanges() || saveBlocked) return true;
     if (SaveLedger(false)) return true;
     error = statusMessage;
     return false;
@@ -170,7 +185,7 @@ void App::LoadLedger() {
     saveBlockedReason.clear();
     commands.Clear();
 
-    const fs::path path = Paths::LedgerFile();
+    const fs::path path = LedgerPath();
     std::error_code ec;
     bool exists = fs::exists(path, ec);
     if (ec) {
@@ -183,14 +198,14 @@ void App::LoadLedger() {
     }
     if (!exists) {
         loadedVersion = JsonIO::kSchemaVersion;
-        SetStatus(StatusLevel::Info, "No saved data found. Starting fresh. Data folder: " + Paths::ToUtf8(Paths::DataDir()));
+        SetStatus(StatusLevel::Info, "Welcome! Your login is ready and your data is encrypted.");
         return;
     }
 
     LedgerData data;
     JsonIO::LoadReport report;
     const auto loadStart = std::chrono::steady_clock::now();
-    IoResult r = JsonIO::Load(path, data, report);
+    IoResult r = SecureFile::LoadLedger(session, path, data, report);
     const double loadSeconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - loadStart).count();
     if (!r.ok) {
@@ -237,17 +252,18 @@ void App::LoadLedger() {
 }
 
 bool App::SaveLedger(bool quiet) {
+    if (!IsUnlocked()) return false;
     if (saveBlocked) {
         if (!quiet) SetStatus(StatusLevel::Warning, saveBlockedReason);
         return false;
     }
-    const fs::path path = Paths::LedgerFile();
+    const fs::path path = LedgerPath();
     std::error_code ec;
 
     // One-time copy of an older-schema file before it is upgraded (P0-A11).
     if (loadedVersion > 0 && loadedVersion < 2 && !versionBackupDone) {   // v2 and v3 need no conversion
         if (fs::exists(path, ec)) {
-            fs::path versioned = path.parent_path() / ("expenses.v" + std::to_string(loadedVersion) + ".bak.json");
+            fs::path versioned = path.parent_path() / ("ledger.v" + std::to_string(loadedVersion) + ".bak.etpp");
             if (!fs::exists(versioned, ec)) {
                 IoResult b = CopyFileSafe(path, versioned);
                 if (!b.ok) {
@@ -260,7 +276,7 @@ bool App::SaveLedger(bool quiet) {
     }
 
     const auto saveStart = std::chrono::steady_clock::now();
-    IoResult r = JsonIO::Save(tracker, path);
+    IoResult r = SecureFile::SaveLedger(session, tracker, path);
     const double saveSeconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - saveStart).count();
     if (!r.ok) {
@@ -281,8 +297,25 @@ bool App::SaveLedger(bool quiet) {
 }
 
 void App::SaveCategorizer() {
-    IoResult r = categorizer.Save(Paths::CategoryRulesFile());
+    if (!IsUnlocked()) return;
+    IoResult r = SecureFile::Write(session, SecureFile::kRulesRole, RulesPath(), categorizer.Serialize());
     if (!r.ok) SetStatus(StatusLevel::Error, "Could not save category rules: " + r.message);
+}
+
+void App::LoadCategorizer() {
+    std::error_code ec;
+    if (!fs::exists(RulesPath(), ec)) {
+        categorizer.ResetToDefaults();
+        return;
+    }
+    std::string text;
+    IoResult r = SecureFile::Read(session, SecureFile::kRulesRole, RulesPath(), text);
+    if (r.ok) r = categorizer.Deserialize(text);
+    Vault::Wipe(text);
+    if (!r.ok) {
+        categorizer.ResetToDefaults();
+        SetStatus(StatusLevel::Warning, "Your category rules could not be read, so the default rules are used. " + r.message);
+    }
 }
 
 void App::SaveSettings() {
@@ -326,10 +359,10 @@ void App::DoGenerate(bool skipBacklog, bool announce) {
 void App::DoReset() {
     if (!MutationsAllowed()) return;
     // Back up the current state first (P0-A10).
-    fs::path backup = Paths::TimestampedSibling(Paths::LedgerFile(), "before-reset");
-    AtomicWriteOptions opts;
-    opts.keepBackup = false;
-    IoResult b = WriteFileAtomic(backup, JsonIO::Serialize(tracker), opts);
+    fs::path backup = Paths::TimestampedSibling(LedgerPath(), "before-reset");
+    std::string json = JsonIO::Serialize(tracker);
+    IoResult b = SecureFile::Write(session, SecureFile::kLedgerRole, backup, json, false);
+    Vault::Wipe(json);
     if (!b.ok) {
         SetStatus(StatusLevel::Error, "Reset cancelled: the backup could not be written. " + b.message);
         return;
@@ -552,9 +585,54 @@ void App::Render() {
     ImGuiWindowFlags mainFlags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
                                  ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoBringToFrontOnFocus |
                                  ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
-    if (!showWelcome) mainFlags |= ImGuiWindowFlags_MenuBar;
+    if (!showWelcome && !GateVisible()) mainFlags |= ImGuiWindowFlags_MenuBar;
     ImGui::Begin("##MainWindow", nullptr, mainFlags);
     ImGui::PopStyleVar(2);
+
+    if (GateVisible()) {
+#ifdef ETP_SCREENSHOT_HOOK
+        // Development builds only: open a login page for a screenshot (ETP_SHOT_AUTH=create|forgot|recovery).
+        static int gateFrame = 0;
+        // ETP_SHOT_LOGIN=id:password logs in by itself, filled in before any text box has the cursor.
+        if (gateFrame == 0) {
+            // ETP_SHOT_BACKUP=<file> with ETP_SHOT_SECRET: runs "Open a backup" on a new PC (screenshot builds only).
+            if (const char* backup = std::getenv("ETP_SHOT_BACKUP")) {
+                auto text = std::make_shared<std::string>();
+                if (ReadWholeFile(Paths::FromUtf8(backup), *text).ok) {
+                    gateBackupText = text;
+                    auth.Show(AuthScreen::Page::OpenBackup);
+                    auth.backupLabel = "test";
+                    if (const char* secret = std::getenv("ETP_SHOT_SECRET")) {
+                        auth.password = secret;
+                        Queue([this]() { HandleAuthRequest(AuthScreen::Request::ImportBackup); });
+                    }
+                }
+            }
+            if (const char* login = std::getenv("ETP_SHOT_LOGIN")) {
+                std::string v = login;
+                size_t colon = v.find(':');
+                if (colon != std::string::npos) {
+                    auth.loginId = v.substr(0, colon);
+                    auth.password = v.substr(colon + 1);
+                    Queue([this]() { HandleAuthRequest(AuthScreen::Request::Login); });
+                }
+            }
+        }
+        if (++gateFrame == 3) {
+            if (const char* page = std::getenv("ETP_SHOT_AUTH")) {
+                std::string what = page;
+                if (what == "create") auth.Show(AuthScreen::Page::Create);
+                else if (what == "forgot") auth.Show(AuthScreen::Page::Forgot);
+                else if (what == "recovery") { auth.Show(AuthScreen::Page::Recovery); auth.recoveryKey = "K7QM-29XD-P14R-8WZN-ABCD-EFGH"; }
+            }
+        }
+#endif
+        RenderGate();
+        ImGui::End();
+        ApplyPending();
+        if (statusTimer > 0.0f) statusTimer -= io.DeltaTime;
+        return;
+    }
 
     if (showWelcome) {
         RenderWelcome();
@@ -567,19 +645,56 @@ void App::Render() {
         return;
     }
 
+#ifdef ETP_SCREENSHOT_HOOK
+    // Development builds only: open a window for a screenshot (ETP_SHOT_OPEN=add|shortcuts|erase).
+    static int shotFrame = 0;
+    if (++shotFrame == 3) {
+        if (const char* open = std::getenv("ETP_SHOT_OPEN")) {
+            std::string what = open;
+            if (what == "add") expensesTab.OpenAdd(ctx);
+            else if (what == "shortcuts") openShortcuts = true;
+            else if (what == "erase") openErase = true;
+            else if (what == "reauth") RequestExport(PendingExport::FullBackup);
+            else if (what == "reauthcsv") RequestExport(PendingExport::Csv);
+            else if (what == "changepw") OpenAccountDialog(AccountDialog::ChangePassword);
+            else if (what == "newrk") OpenAccountDialog(AccountDialog::NewRecoveryKey);
+            else if (what == "deletelogin") OpenAccountDialog(AccountDialog::DeleteLogin);
+            else if (what == "backuppw") { backupInfo = {"Nipun", "2026-12-01"}; backupText = std::make_shared<const std::string>("x"); openBackupPassword = true; }
+        }
+    }
+#endif
     RenderMenuBar();
 
     const float statusH = ImGui::GetFrameHeightWithSpacing() + ImGui::GetStyle().ItemSpacing.y;
     ImGui::BeginChild("##Content", ImVec2(0, -statusH), ImGuiChildFlags_None);
+    {
+        // Red Lock button at the right end of the tab row (also Ctrl+L and File > Lock).
+        const ImVec2 rowStart = ImGui::GetCursorScreenPos();
+        const char* lockLabel = "Lock";
+        const float lockW = ImGui::CalcTextSize(lockLabel).x + ImGui::GetFontSize() * 2.0f;
+        ImGui::SetCursorScreenPos(ImVec2(rowStart.x + ImGui::GetContentRegionAvail().x - lockW, rowStart.y));
+        ImGui::BeginDisabled(!jobs.empty());
+        if (Ui::DangerButton(lockLabel, ImVec2(lockW, ImGui::GetFrameHeight()))) Queue([this]() { Lock(); });
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("Lock (Ctrl+L). Logged in as %s.", session.LoginId().c_str());
+        ImGui::SetCursorScreenPos(rowStart);
+    }
     if (ImGui::BeginTabBar("##Tabs")) {
-        if (ImGui::BeginTabItem("Dashboard"))     { dashboardTab.Render(ctx);     ImGui::EndTabItem(); }
-        if (ImGui::BeginTabItem("Expenses"))      { expensesTab.Render(ctx);      ImGui::EndTabItem(); }
-        if (ImGui::BeginTabItem("Subscriptions")) { subscriptionsTab.Render(ctx); ImGui::EndTabItem(); }
-        if (ImGui::BeginTabItem("Budget"))        { budgetTab.Render(ctx);        ImGui::EndTabItem(); }
-        if (ImGui::BeginTabItem("Goals"))         { goalsTab.Render(ctx);         ImGui::EndTabItem(); }
-        if (ImGui::BeginTabItem("Analytics"))     { analyticsTab.Render(ctx);     ImGui::EndTabItem(); }
+        const int want = requestedTab;
+        requestedTab = -1;
+        auto flags = [want](AppTab tab) {
+            return want == static_cast<int>(tab) ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None;
+        };
+        if (ImGui::BeginTabItem("Dashboard", nullptr, flags(AppTab::Dashboard)))         { dashboardTab.Render(ctx);     ImGui::EndTabItem(); }
+        if (ImGui::BeginTabItem("Expenses", nullptr, flags(AppTab::Expenses)))           { expensesTab.Render(ctx);      ImGui::EndTabItem(); }
+        if (ImGui::BeginTabItem("Subscriptions", nullptr, flags(AppTab::Subscriptions))) { subscriptionsTab.Render(ctx); ImGui::EndTabItem(); }
+        if (ImGui::BeginTabItem("Budget", nullptr, flags(AppTab::Budget)))               { budgetTab.Render(ctx);        ImGui::EndTabItem(); }
+        if (ImGui::BeginTabItem("Goals", nullptr, flags(AppTab::Goals)))                 { goalsTab.Render(ctx);         ImGui::EndTabItem(); }
+        if (ImGui::BeginTabItem("Analytics", nullptr, flags(AppTab::Analytics)))         { analyticsTab.Render(ctx);     ImGui::EndTabItem(); }
         ImGui::EndTabBar();
     }
+    expensesTab.RenderPopups(ctx);
     ImGui::EndChild();
 
     RenderStatusBar();
@@ -609,12 +724,15 @@ void App::Render() {
 
 void App::HandleShortcuts() {
     if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_S, ImGuiInputFlags_RouteGlobal)) Queue([this]() { SaveLedger(false); });
+    if (ImGui::Shortcut(ImGuiKey_F1, ImGuiInputFlags_RouteGlobal)) openShortcuts = true;
+    if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_L, ImGuiInputFlags_RouteGlobal)) Queue([this]() { Lock(); });
 
     // Ledger undo/redo never fires while typing or while a dialog is open (P0-E3).
     const bool typing = ImGui::GetIO().WantTextInput;
     const bool dialogOpen = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
     if (typing || dialogOpen || saveBlocked) return;
     if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_Z, ImGuiInputFlags_RouteGlobal)) Queue([this]() { DoUndo(); });
+    if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_N, ImGuiInputFlags_RouteGlobal) && !readOnly) expensesTab.OpenAdd(ctx);
     if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_Y, ImGuiInputFlags_RouteGlobal) ||
         ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_Z, ImGuiInputFlags_RouteGlobal)) {
         Queue([this]() { DoRedo(); });
@@ -630,9 +748,10 @@ void App::RenderMenuBar() {
         ImGui::Separator();
         if (ImGui::MenuItem("Import CSV...", nullptr, false, !locked)) Queue([this]() { StartImport(); });
         if (ImGui::MenuItem("Restore from Backup...", nullptr, false, jobs.empty())) Queue([this]() { StartRestore(); });
-        if (ImGui::MenuItem("Export CSV...")) Queue([this]() { ExportCsv(); });
-        if (ImGui::MenuItem("Export Full Backup...")) Queue([this]() { ExportFullBackup(); });
-        if (ImGui::MenuItem("Export JSON...")) Queue([this]() { ExportJson(); });
+        if (ImGui::MenuItem("Export Backup (encrypted)...")) RequestExport(PendingExport::FullBackup);
+        if (ImGui::MenuItem("Back Up All Logins on This PC...")) RequestExport(PendingExport::Family);
+        if (ImGui::MenuItem("Export CSV (not protected)...")) RequestExport(PendingExport::Csv);
+        if (ImGui::MenuItem("Export JSON (not protected)...")) RequestExport(PendingExport::Json);
         if (ImGui::MenuItem("Export Monthly Report...")) {
             reportYear = Date::Today().year;
             reportMonth = Date::Today().month;
@@ -640,6 +759,18 @@ void App::RenderMenuBar() {
         }
         ImGui::Separator();
         if (ImGui::MenuItem("Open data folder")) Ui::OpenFolder(Paths::DataDir());
+        if (ImGui::BeginMenu("Account")) {
+            ImGui::TextDisabled("Logged in as %s", session.LoginId().c_str());
+            ImGui::Separator();
+            if (ImGui::MenuItem("Change Password...", nullptr, false, jobs.empty())) OpenAccountDialog(AccountDialog::ChangePassword);
+            if (ImGui::MenuItem("Get a New Recovery Key...", nullptr, false, jobs.empty())) OpenAccountDialog(AccountDialog::NewRecoveryKey);
+            ImGui::Separator();
+            if (ImGui::MenuItem("Delete This Login...", nullptr, false, jobs.empty())) OpenAccountDialog(AccountDialog::DeleteLogin);
+            ImGui::EndMenu();
+        }
+        if (ImGui::MenuItem("Lock", "Ctrl+L", false, jobs.empty())) Queue([this]() { Lock(); });
+        ImGui::Separator();
+        if (ImGui::MenuItem("Reset Everything...", nullptr, false, !locked && !readOnly)) openErase = true;
         ImGui::Separator();
         if (ImGui::MenuItem("Exit", "Alt+F4")) RequestExit();
         ImGui::EndMenu();
@@ -689,13 +820,15 @@ void App::RenderMenuBar() {
         if (ImGui::MenuItem("Find Subscriptions in Past Payments...", nullptr, false, !locked)) {
             Queue([this]() { OfferSubscriptionDetection(true); });
         }
-        if (ImGui::MenuItem("Generate Pending Bills Now", nullptr, false, !locked)) {
+        if (ImGui::MenuItem("Record Due Subscription Payments Now", nullptr, false, !locked)) {
             Queue([this]() { RequestRecurringGeneration(true); });
         }
         ImGui::EndMenu();
     }
 
     if (ImGui::BeginMenu("Help")) {
+        if (ImGui::MenuItem("Keyboard Shortcuts", "F1")) openShortcuts = true;
+        ImGui::Separator();
         if (ImGui::MenuItem("About Expense Tracker Plus Plus...")) openAbout = true;
         ImGui::EndMenu();
     }
@@ -740,7 +873,7 @@ void App::RenderStatusBar() {
                                                            : tk.text;
         ImGui::TextColored(color, "%s", statusMessage.c_str());
     } else {
-        ImGui::Text("%d transactions", tracker.GetExpenseCount());
+        ImGui::Text("%s  |  %d transactions", session.LoginId().c_str(), tracker.GetExpenseCount());
         ImGui::SameLine();
         if (readOnly) ImGui::TextColored(tk.warning, "| Read-only");
         else if (saveBlocked) ImGui::TextColored(tk.danger, "| Saving disabled");
@@ -750,6 +883,24 @@ void App::RenderStatusBar() {
     if (!statusDetails.empty()) {
         ImGui::SameLine();
         if (ImGui::SmallButton("Details")) openDetails = true;
+    }
+
+    // Visible Undo / Redo for transaction changes (also Ctrl+Z / Ctrl+Y).
+    if (!saveBlocked && (commands.CanUndo() || commands.CanRedo())) {
+        const ImGuiStyle& style = ImGui::GetStyle();
+        const float undoW = ImGui::CalcTextSize("Undo").x + style.FramePadding.x * 2;
+        const float redoW = ImGui::CalcTextSize("Redo").x + style.FramePadding.x * 2;
+        ImGui::SameLine(ImGui::GetContentRegionMax().x - undoW - redoW - style.ItemSpacing.x);
+        ImGui::BeginDisabled(!commands.CanUndo());
+        if (ImGui::SmallButton("Undo")) Queue([this]() { DoUndo(); });
+        ImGui::EndDisabled();
+        if (commands.CanUndo() && ImGui::IsItemHovered())
+            ImGui::SetTooltip("Undo %s (Ctrl+Z)", commands.PeekUndoName().c_str());
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!commands.CanRedo());
+        if (ImGui::SmallButton("Redo")) Queue([this]() { DoRedo(); });
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Redo (Ctrl+Y)");
     }
 }
 
@@ -764,9 +915,79 @@ void App::RenderModals() {
     RenderRulesModal();
     RenderReportModal();
     RenderAboutModal();
+    RenderEraseModal();
+    RenderShortcutsModal();
+    RenderReauthModal();
+    RenderAccountModal();
+    RenderBackupPasswordModal();
     RenderDetailsModal();
     RenderRestoreModal();
     RenderBusyModal();
+}
+
+// File > Reset Everything: same safety as before (a timestamped backup is written first).
+void App::RenderEraseModal() {
+    const char* id = "Reset everything?";
+    if (openErase) {
+        ImGui::OpenPopup(id);
+        openErase = false;
+    }
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (!ImGui::BeginPopupModal(id, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+    const float u = ImGui::GetFontSize();
+    ImGui::Text("This deletes ALL your data:");
+    ImGui::BulletText("All transactions");
+    ImGui::BulletText("All subscriptions");
+    ImGui::BulletText("All budgets and goals");
+    ImGui::BulletText("Custom exchange rates");
+    ImGui::Spacing();
+    Ui::MutedText("A copy of your current data is saved in the data folder first.");
+    ImGui::Spacing();
+    if (Ui::DangerButton("Yes, reset everything", ImVec2(u * 12, 0))) {
+        Queue([this]() { DoReset(); });
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel", ImVec2(u * 7, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+}
+
+// Help > Keyboard Shortcuts (F1).
+void App::RenderShortcutsModal() {
+    const char* id = "Keyboard shortcuts";
+    if (openShortcuts) {
+        if (!ImGui::IsPopupOpen(id)) ImGui::OpenPopup(id);
+        openShortcuts = false;
+    }
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (!ImGui::BeginPopupModal(id, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+    static const char* const kRows[][2] = {
+        {"Ctrl+N", "Add a transaction (from any tab)"},
+        {"Enter", "Save the open window (Add, Edit, ...)"},
+        {"Esc", "Close the open window without saving"},
+        {"Ctrl+Z", "Undo the last transaction change"},
+        {"Ctrl+Y", "Redo"},
+        {"Ctrl+S", "Save now (changes also save by themselves)"},
+        {"Double-click", "Edit a transaction or subscription"},
+        {"Right-click", "More actions for a transaction"},
+        {"F1", "This list"},
+    };
+    if (ImGui::BeginTable("##keys", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingFixedFit)) {
+        for (auto& row : kRows) {
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            ImGui::TextColored(ThemeManager::Tokens().accent, "%s", row[0]);
+            ImGui::TableSetColumnIndex(1);
+            ImGui::TextUnformatted(row[1]);
+        }
+        ImGui::EndTable();
+    }
+    ImGui::Spacing();
+    if (ImGui::Button("Close", ImVec2(ImGui::GetFontSize() * 7, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
+        Ui::SubmitShortcutPressed()) {
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
 }
 
 void App::RenderLoadFailedModal() {
@@ -781,7 +1002,7 @@ void App::RenderLoadFailedModal() {
     ImGui::Spacing();
     ImGui::TextWrapped("%s", loadFailedMessage.c_str());
     ImGui::Spacing();
-    ImGui::TextWrapped("File: %s", Paths::ToUtf8(Paths::LedgerFile()).c_str());
+    ImGui::TextWrapped("File: %s", Paths::ToUtf8(LedgerPath()).c_str());
     if (loadBackupOk) ImGui::TextWrapped("A copy was saved to: %s", Paths::ToUtf8(loadBackupPath).c_str());
     ImGui::Spacing();
     const float bw = ImGui::GetFontSize() * 10;
@@ -1155,18 +1376,17 @@ void App::RenderReportModal() {
     ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
     if (!ImGui::BeginPopupModal("Export Monthly Report", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
     const float u = ImGui::GetFontSize();
-    Ui::YearInput("Year", reportYear, u * 7);
-    Ui::MonthCombo("Month", reportMonth, false, u * 9);
+    Ui::MonthPicker("##reportPeriod", reportYear, reportMonth, false, ctx.today);
     Ui::MutedText("Includes the cash-flow summary, budget adherence, top 10 transactions and active subscriptions.");
     ImGui::Spacing();
     if (ImGui::Button("Export HTML...", ImVec2(u * 9, 0))) {
         ImGui::CloseCurrentPopup();
-        Queue([this]() { ExportReport(ReportGenerator::Format::Html); });
+        RequestExport(PendingExport::ReportHtml);
     }
     ImGui::SameLine();
     if (ImGui::Button("Export Markdown...", ImVec2(u * 9, 0))) {
         ImGui::CloseCurrentPopup();
-        Queue([this]() { ExportReport(ReportGenerator::Format::Markdown); });
+        RequestExport(PendingExport::ReportMd);
     }
     ImGui::SameLine();
     if (ImGui::Button("Cancel", ImVec2(u * 7, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) ImGui::CloseCurrentPopup();
@@ -1259,10 +1479,81 @@ void App::RenderBusyModal() {
 void App::StartRestore() {
     if (!jobs.empty()) return;
     fs::path file;
-    if (!Ui::OpenFileDialog(L"Backups and exports (*.json;*.bak)\0*.json;*.bak\0All files (*.*)\0*.*\0", file,
-                            Paths::DataDir())) {
+    if (!Ui::OpenFileDialog(L"Backups (*.etppbackup;*.etpp;*.json;*.bak)\0*.etppbackup;*.etpp;*.json;*.bak\0All files (*.*)\0*.*\0",
+                            file, session.Dir())) {
         return;
     }
+    // Look at the start of the file to see what it is.
+    std::string head(4096, '\0');
+    {
+        std::ifstream in(file, std::ios::binary);
+        in.read(&head[0], static_cast<std::streamsize>(head.size()));
+        head.resize(static_cast<size_t>(std::max<std::streamsize>(0, in.gcount())));
+    }
+
+    if (Backup::LooksLikeFamily(head)) {
+        std::string text;
+        IoResult r = ReadWholeFile(file, text);
+        if (r.ok) AddFamilyBackup(text);
+        else SetStatus(StatusLevel::Error, "Could not read " + Paths::ToUtf8(file.filename()) + ": " + r.message);
+        return;
+    }
+
+    if (Backup::LooksLikeBackup(head)) {
+        // Encrypted backup: read it, then ask for its password.
+        struct Envelope { IoResult io; std::shared_ptr<const std::string> text; Backup::Info info; };
+        RunJob<Envelope>("Reading backup " + Paths::ToUtf8(file.filename()) + "...",
+            [file]() {
+                Envelope e;
+                auto text = std::make_shared<std::string>();
+                e.io = ReadWholeFile(file, *text);
+                if (e.io.ok && !Backup::ReadInfo(*text, e.info)) e.io = IoResult::Fail("The backup is damaged or incomplete.");
+                e.text = text;
+                return e;
+            },
+            [this, file](Envelope& e) {
+                if (!e.io.ok) {
+                    SetStatus(StatusLevel::Error, "Could not read " + Paths::ToUtf8(file.filename()) + ": " + e.io.message);
+                    return;
+                }
+                backupFile = file;
+                backupText = e.text;
+                backupInfo = e.info;
+                backupError.clear();
+                openBackupPassword = true;
+            });
+        return;
+    }
+
+    if (SecureFile::LooksEncrypted(head)) {
+        // One of this login's own encrypted copies (.bak, before-restore, before-reset). The job gets
+        // its own copy of the key, so it never touches the session.
+        auto key = std::make_shared<Vault::SecretKey>();
+        std::memcpy(key->Fill(), session.DataKey().Data(), Vault::kKeySize);
+        const std::string context = session.Context(SecureFile::kLedgerRole);
+        RunJob<RestoreLoad>("Reading " + Paths::ToUtf8(file.filename()) + "...",
+            [file, key, context]() {
+                RestoreLoad out;
+                out.file = file;
+                std::error_code ec;
+                out.bytes = fs::file_size(file, ec);
+                const auto start = std::chrono::steady_clock::now();
+                out.io = SecureFile::LoadLedgerWithKey(*key, context, file, out.data, out.report);
+                out.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+                out.note = "An encrypted copy of your own data.";
+                return out;
+            },
+            [this](RestoreLoad& r) {
+                if (!r.io.ok) {
+                    SetStatus(StatusLevel::Error, "Could not read " + Paths::ToUtf8(r.file.filename()) + ": " + r.io.message);
+                    return;
+                }
+                pendingRestore = std::make_unique<RestoreLoad>(std::move(r));
+                openRestorePopup = true;
+            });
+        return;
+    }
+
     RunJob<RestoreLoad>("Reading backup " + Paths::ToUtf8(file.filename()) + "...",
         [file]() {
             RestoreLoad out;
@@ -1272,6 +1563,8 @@ void App::StartRestore() {
             const auto start = std::chrono::steady_clock::now();
             out.io = JsonIO::LoadBackupFile(file, out.data, out.report, out.extras);
             out.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            out.unprotected = true;
+            out.note = "This file is not protected: anyone who has it can read it. Delete it after restoring.";
             return out;
         },
         [this](RestoreLoad& r) {
@@ -1289,10 +1582,10 @@ void App::DoRestore(bool replace) {
     if (!pendingRestore) return;
     std::unique_ptr<RestoreLoad> restore = std::move(pendingRestore);
     const std::string name = Paths::ToUtf8(restore->file.filename());
-    const fs::path ledger = Paths::LedgerFile();
+    const fs::path ledger = LedgerPath();
     std::error_code ec;
 
-    // 1. Make sure unsaved work is on disk, then copy the current file aside.
+    // 1. Make sure unsaved work is on disk, then copy the current (encrypted) file aside.
     if (tracker.HasChanges() && !saveBlocked) SaveLedger(true);
     fs::path before;
     if (fs::exists(ledger, ec)) {
@@ -1391,6 +1684,7 @@ void App::RenderRestoreModal() {
     else std::snprintf(size, sizeof(size), "%.0f KB", static_cast<double>(r.bytes) / 1024.0);
     ImGui::Text("File: %s  (%s, read in %.1f s)", Paths::ToUtf8(r.file.filename()).c_str(), size, r.seconds);
     Ui::MutedText("%s", Paths::ToUtf8(r.file.parent_path()).c_str());
+    if (!r.note.empty()) ImGui::TextColored(r.unprotected ? tk.warning : tk.success, "%s", r.note.c_str());
     ImGui::Separator();
 
     int total = s.expenses + s.incomes + s.transfers + s.savings;
@@ -1429,7 +1723,7 @@ void App::RenderRestoreModal() {
     ImGui::TextColored(tk.text, "Merge");
     ImGui::SameLine();
     Ui::MutedText("- adds what is missing; duplicates are skipped; your budgets and rates are kept.");
-    Ui::MutedText("Either way, your current data file is copied to expenses.before-restore-<date>.json first.");
+    Ui::MutedText("Either way, an encrypted copy of your current data is kept first (ledger.before-restore-<date>.etpp).");
     if (!canMerge && !newer) Ui::MutedText("Merge is unavailable while the current data is open read-only.");
     ImGui::Spacing();
 
@@ -1472,17 +1766,686 @@ void App::RenderRestoreModal() {
     ImGui::EndPopup();
 }
 
+// ── Logins (release 2.1) ──────────────────────────────────────────
+
+void App::RenderGate() {
+    const float statusH = statusTimer > 0.0f && !statusMessage.empty() ? ImGui::GetFrameHeightWithSpacing() : 0.0f;
+    ImGui::BeginChild("##GateArea", ImVec2(0, -statusH), ImGuiChildFlags_None,
+                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    AuthScreen::Request request = AuthScreen::Request::None;
+    welcome.Render([&](float w, float h) { request = auth.Render(w, h, anyAccounts); });
+    ImGui::EndChild();
+    if (statusH > 0.0f) {
+        ImGui::Separator();
+        ImGui::AlignTextToFramePadding();
+        const ThemeTokens& tk = ThemeManager::Tokens();
+        ImGui::TextColored(statusLevel == StatusLevel::Error ? tk.danger : statusLevel == StatusLevel::Warning ? tk.warning
+                                                                                                             : tk.muted,
+                           "%s", statusMessage.c_str());
+    }
+    if (request != AuthScreen::Request::None) Queue([this, request]() { HandleAuthRequest(request); });
+}
+
+void App::HandleAuthRequest(AuthScreen::Request request) {
+    std::string error;
+    switch (request) {
+        case AuthScreen::Request::Create: {
+            if (auth.Current() == AuthScreen::Page::Protect) {
+                ProtectExistingData();
+                return;
+            }
+            std::string recovery;
+            WipeSessionData();
+            if (!accounts->Create(auth.loginId, auth.password, session, recovery, error)) {
+                auth.error = error;
+                return;
+            }
+            anyAccounts = true;
+            tracker.MarkDirty();   // write the (empty) encrypted ledger and rules right away
+            SaveLedger(true);
+            SaveCategorizer();
+            OnUnlocked();
+            auth.Show(AuthScreen::Page::Recovery);
+            auth.recoveryKey = std::move(recovery);
+            return;
+        }
+        case AuthScreen::Request::Login: {
+            WipeSessionData();
+            if (!accounts->Login(auth.loginId, auth.password, session, error)) {
+                auth.LoginFailed();
+                Vault::Wipe(auth.password);
+                auth.error = error;
+                return;
+            }
+            auth.LoginSucceeded();
+            auth.Show(AuthScreen::Page::Login);   // clears what was typed; the app opens
+            OnUnlocked();
+            return;
+        }
+        case AuthScreen::Request::Reset: {
+            WipeSessionData();
+            if (!accounts->ResetPassword(auth.loginId, auth.recoveryInput, auth.password, session, error)) {
+                auth.LoginFailed();
+                auth.error = error;
+                return;
+            }
+            auth.LoginSucceeded();
+            // The recovery key that was just used is replaced by a new one.
+            std::string fresh;
+            bool replaced = accounts->ReplaceRecoveryKey(session, auth.password, fresh, error);
+            OnUnlocked();
+            if (replaced) {
+                auth.Show(AuthScreen::Page::Recovery);
+                auth.recoveryKey = std::move(fresh);
+                SetStatus(StatusLevel::Success, "Your new password is set. Here is a new recovery key; the old one no longer works.");
+            } else {
+                auth.Show(AuthScreen::Page::Login);
+                SetStatus(StatusLevel::Warning, "Your new password is set. Your old recovery key still works.");
+            }
+            return;
+        }
+        case AuthScreen::Request::SaveRecoveryFile:
+            SaveRecoveryKeyFile(auth.recoveryKey);
+            return;
+        case AuthScreen::Request::PickBackup:
+            PickBackupAtLogin();
+            return;
+        case AuthScreen::Request::ImportBackup:
+            ImportBackupAtLogin();
+            return;
+        case AuthScreen::Request::RecoveryDone:
+            auth.ClearRecoveryKey();
+            auth.Show(AuthScreen::Page::Login);   // the app opens (already logged in)
+            return;
+        case AuthScreen::Request::None:
+            return;
+    }
+}
+
+void App::OnUnlocked() {
+    LoadCategorizer();
+    LoadLedger();
+    lastDay = Date::Today();
+    backfillSuppressed = false;
+    if (!saveBlocked) RequestRecurringGeneration(false);
+    if (settings.syncRatesOnLaunch && !saveBlocked) StartRateSync(false);
+    std::error_code ec;
+    if (fs::exists(Paths::LedgerFile(), ec)) {
+        SetStatus(StatusLevel::Warning, "An unprotected data file (expenses.json) is still in the data folder. "
+                                        "Bring it in with File > Restore from Backup, then delete it.");
+    }
+}
+
+// First start after updating from 2.0.x: create a login, move the unencrypted data into it,
+// check the encrypted copy, and only then remove the unencrypted files.
+void App::ProtectExistingData() {
+    LedgerData plain;
+    JsonIO::LoadReport report;
+    IoResult r = JsonIO::Load(Paths::LedgerFile(), plain, report);
+    if (!r.ok) {
+        auth.error = "Your existing data file could not be read, so nothing was changed: " + r.message;
+        return;
+    }
+    if (report.newerVersion) {
+        auth.error = "Your data was saved by a newer version of the app. Please update the app first.";
+        return;
+    }
+    std::string recovery, error;
+    WipeSessionData();
+    if (!accounts->Create(auth.loginId, auth.password, session, recovery, error)) {
+        auth.error = error;
+        return;
+    }
+    anyAccounts = true;
+
+    tracker.ReplaceAll(std::move(plain));
+    IoResult rules = categorizer.Load(Paths::CategoryRulesFile());
+    if (!rules.ok) categorizer.ResetToDefaults();
+    loadedVersion = JsonIO::kSchemaVersion;
+    versionBackupDone = true;
+    tracker.MarkDirty();
+    bool saved = SaveLedger(true);
+    SaveCategorizer();
+
+    // Read the encrypted copy back and compare before deleting anything.
+    bool verified = false;
+    if (saved) {
+        LedgerData check;
+        JsonIO::LoadReport checkReport;
+        if (SecureFile::LoadLedger(session, LedgerPath(), check, checkReport).ok) {
+            ExpenseTracker copy;
+            copy.ReplaceAll(std::move(check));
+            std::string a = JsonIO::Serialize(copy), b = JsonIO::Serialize(tracker);
+            verified = a == b;
+            Vault::Wipe(a);
+            Vault::Wipe(b);
+        }
+    }
+
+    const int count = tracker.GetExpenseCount();
+    std::string msg;
+    if (verified) {
+        std::vector<fs::path> left = Migration::RemovePlainData(Paths::DataDir());
+        const fs::path old = Paths::OldAppDataCopy();
+        if (auth.hasOldCopy && auth.deleteOldCopy && !old.empty()) {
+            std::vector<fs::path> leftOld = Migration::RemovePlainData(old);
+            left.insert(left.end(), leftOld.begin(), leftOld.end());
+        }
+        msg = "Your data is protected: " + std::to_string(count) + " transaction(s) moved into your login and encrypted.";
+        if (left.empty()) {
+            msg += " The old unprotected files were deleted.";
+            SetStatus(StatusLevel::Success, msg + " Backups or CSV files you exported earlier are not protected; delete them if you don't need them.");
+        } else {
+            std::vector<std::string> names;
+            for (auto& f : left) names.push_back(Paths::ToUtf8(f));
+            SetStatus(StatusLevel::Warning, msg + " Some old unprotected files could not be deleted - see Details.", names);
+        }
+    } else {
+        SetStatus(StatusLevel::Warning, "Your login was created, but the encrypted copy could not be checked, so the old "
+                                        "unprotected file was kept. " + statusMessage);
+    }
+    lastDay = Date::Today();
+    if (!saveBlocked) RequestRecurringGeneration(false);
+    if (settings.syncRatesOnLaunch && !saveBlocked) StartRateSync(false);
+    auth.Show(AuthScreen::Page::Recovery);
+    auth.recoveryKey = std::move(recovery);
+}
+
+void App::SaveRecoveryKeyFile(const std::string& key) {
+    fs::path file;
+    std::wstring name = L"Expense Tracker recovery key - " + Paths::FromUtf8(session.LoginId()).wstring() + L".txt";
+    if (!Ui::SaveFileDialog(L"Text file (*.txt)\0*.txt\0", L"txt", name, file)) return;
+    std::string text = "Expense Tracker Plus Plus - recovery key\r\n\r\n"
+                       "Login ID:      " + session.LoginId() + "\r\n"
+                       "Recovery key:  " + key + "\r\n"
+                       "Created:       " + Date::Today().ToString() + "\r\n\r\n"
+                       "If you forget your password, choose \"Forgot password?\" on the login screen and enter this key.\r\n"
+                       "Keep this file somewhere other than this PC (a pendrive, your phone, a printout).\r\n"
+                       "Anyone with this key and your Login ID can open your data.\r\n";
+    AtomicWriteOptions opts;
+    opts.keepBackup = false;
+    IoResult r = WriteFileAtomic(file, text, opts);
+    Vault::Wipe(text);
+    if (r.ok) SetStatus(StatusLevel::Success, "Recovery key saved to " + Paths::ToUtf8(file) + ". Move it off this PC.");
+    else if (IsUnlocked() && !GateVisible()) acctError = "Could not save the file: " + r.message;
+    else auth.error = "Could not save the file: " + r.message;
+}
+
+void App::Lock() {
+    if (!IsUnlocked()) return;
+    if (!jobs.empty()) {
+        SetStatus(StatusLevel::Warning, "Please wait until \"" + jobs.front().label + "\" has finished, then lock.");
+        return;
+    }
+    if (tracker.HasChanges() && !saveBlocked && !SaveLedger(true)) {
+        SetStatus(StatusLevel::Error, "Not locked: your changes could not be saved. " + statusMessage);
+        return;
+    }
+    WipeSessionData();
+    auth.Show(AuthScreen::Page::Login);
+    SetStatus(StatusLevel::Info, "Locked. Log in to continue.");
+}
+
+void App::WipeSessionData() {
+    // Close every open window first, so nothing of this person is shown after the next login.
+    if (ImGuiContext* g = ImGui::GetCurrentContext(); g && g->OpenPopupStack.Size > 0) ImGui::ClosePopupToLevel(0, false);
+    tracker.ReplaceAll(LedgerData());
+    tracker.ClearDirty();
+    commands.Clear();
+    categorizer.ResetToDefaults();
+    dashboardTab = DashboardTab();
+    expensesTab = ExpensesTab();
+    subscriptionsTab = SubscriptionsTab();
+    budgetTab = BudgetTab();
+    goalsTab = GoalsTab();
+    analyticsTab = AnalyticsTab();
+    pendingRestore.reset();
+    restoreFromWelcome = false;
+    detectedSubs.clear();
+    detectedUnresolved.clear();
+    importStage = ImportStage::None;
+    Vault::Wipe(importContent);
+    statusDetails.clear();
+    loadFailed = false;
+    saveBlocked = false;
+    readOnly = false;
+    saveBlockedReason.clear();
+    showWelcome = false;
+    welcomeHasData = false;
+    autoSaveTimer = 0.0f;
+    ClearAccountFields();
+    accountDialog = AccountDialog::None;
+    session.Close();
+}
+
+// ── Password check before exports, and opening encrypted backups ──
+
+void App::RequestExport(PendingExport what) {
+    pendingExport = what;
+    Vault::Wipe(reauthPassword);
+    reauthError.clear();
+    openReauth = true;
+}
+
+void App::RunExport(PendingExport what) {
+    switch (what) {
+        case PendingExport::FullBackup: ExportFullBackup(); break;
+        case PendingExport::Family:     ExportFamilyBackup(); break;
+        case PendingExport::Csv:        ExportCsv(); break;
+        case PendingExport::Json:       ExportJson(); break;
+        case PendingExport::ReportHtml: ExportReport(ReportGenerator::Format::Html); break;
+        case PendingExport::ReportMd:   ExportReport(ReportGenerator::Format::Markdown); break;
+        case PendingExport::None:       break;
+    }
+}
+
+void App::RenderReauthModal() {
+    const char* id = "Confirm it's you";
+    if (openReauth) {
+        ImGui::OpenPopup(id);
+        openReauth = false;
+    }
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(ImGui::GetFontSize() * 28, 0), ImGuiCond_Appearing);
+    if (!ImGui::BeginPopupModal(id, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+    const ThemeTokens& tk = ThemeManager::Tokens();
+    const float u = ImGui::GetFontSize();
+    if (pendingExport == PendingExport::FullBackup) {
+        ImGui::TextWrapped("Enter your password to export a backup. The backup is encrypted: it opens only with your "
+                           "password or recovery key.");
+    } else if (pendingExport == PendingExport::Family) {
+        ImGui::TextWrapped("Enter your password to back up every login on this PC. Each login's data stays encrypted: "
+                           "it opens only with that person's own password or recovery key.");
+    } else {
+        ImGui::TextColored(tk.warning, "This file will NOT be protected.");
+        ImGui::TextWrapped("Anyone who gets it can read your transactions. Keep it safe, and delete it when you no "
+                           "longer need it. Enter your password to continue.");
+    }
+    ImGui::Spacing();
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+    ImGui::InputTextWithHint("##reauth", "Password", &reauthPassword, ImGuiInputTextFlags_Password);
+    Ui::ErrorText(reauthError);
+    ImGui::Spacing();
+    if (ImGui::Button("Continue", ImVec2(u * 8, 0)) || Ui::SubmitShortcutPressed()) {
+        if (accounts->VerifyPassword(session, reauthPassword)) {
+            Vault::Wipe(reauthPassword);
+            reauthError.clear();
+            PendingExport what = pendingExport;
+            pendingExport = PendingExport::None;
+            ImGui::CloseCurrentPopup();
+            Queue([this, what]() { RunExport(what); });
+        } else {
+            Vault::Wipe(reauthPassword);
+            reauthError = "The password is wrong.";
+        }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel", ImVec2(u * 7, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+        Vault::Wipe(reauthPassword);
+        pendingExport = PendingExport::None;
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+}
+
+void App::RenderBackupPasswordModal() {
+    const char* id = "Open encrypted backup";
+    if (openBackupPassword && jobs.empty()) {
+        ImGui::OpenPopup(id);
+        openBackupPassword = false;
+    }
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(ImGui::GetFontSize() * 28, 0), ImGuiCond_Appearing);
+    if (!ImGui::BeginPopupModal(id, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+    const float u = ImGui::GetFontSize();
+    ImGui::TextWrapped("Backup of \"%s\"%s%s.", backupInfo.loginId.c_str(), backupInfo.createdAt.empty() ? "" : " from ",
+                       backupInfo.createdAt.c_str());
+    ImGui::TextWrapped("Enter the password of that login, or its recovery key.");
+    ImGui::Spacing();
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+    ImGui::InputTextWithHint("##backupSecret", "Password or recovery key", &backupSecret, ImGuiInputTextFlags_Password);
+    Ui::ErrorText(backupError);
+    ImGui::Spacing();
+    if (ImGui::Button("Open", ImVec2(u * 8, 0)) || Ui::SubmitShortcutPressed()) {
+        ImGui::CloseCurrentPopup();
+        Queue([this]() { OpenEncryptedBackup(); });
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel", ImVec2(u * 7, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+        Vault::Wipe(backupSecret);
+        backupText.reset();
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+}
+
+void App::OpenEncryptedBackup() {
+    if (!backupText) return;
+    // The job gets its own copies (the app may close while it runs).
+    auto text = backupText;
+    auto secret = std::make_shared<std::string>(backupSecret);
+    Vault::Wipe(backupSecret);
+    const fs::path file = backupFile;
+    const std::string who = backupInfo.loginId, when = backupInfo.createdAt;
+    RunJob<RestoreLoad>("Opening backup " + Paths::ToUtf8(file.filename()) + "...",
+        [text, secret, file, who, when]() {
+            RestoreLoad out;
+            out.file = file;
+            out.bytes = text->size();
+            const auto start = std::chrono::steady_clock::now();
+            std::string json;
+            out.io = Backup::Open(*text, *secret, json);
+            Vault::Wipe(*secret);
+            if (!out.io.ok) {
+                out.wrongSecret = true;
+                return out;
+            }
+            out.io = JsonIO::ParseBackupText(std::move(json), out.data, out.report, out.extras);
+            out.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            out.note = "Encrypted backup of \"" + who + "\"" + (when.empty() ? std::string() : " from " + when) + ".";
+            return out;
+        },
+        [this](RestoreLoad& r) {
+            if (r.wrongSecret) {
+                backupError = r.io.message;
+                openBackupPassword = true;   // ask again
+                return;
+            }
+            backupText.reset();
+            if (!r.io.ok) {
+                SetStatus(StatusLevel::Error, "Could not read " + Paths::ToUtf8(r.file.filename()) + ": " + r.io.message);
+                return;
+            }
+            pendingRestore = std::make_unique<RestoreLoad>(std::move(r));
+            openRestorePopup = true;
+        });
+}
+
+// ── Moving to a new PC, family backup ────────────────────────────
+
+void App::ExportFamilyBackup() {
+    if (tracker.HasChanges() && !saveBlocked) SaveLedger(true);   // include the latest changes
+    fs::path file;
+    const Date today = Date::Today();
+    std::wstring name = L"ExpenseTrackerPlusPlus-AllLogins-" + Paths::FromUtf8(today.ToString()).wstring() + L".etppfamily";
+    if (!Ui::SaveFileDialog(L"Family backup (*.etppfamily)\0*.etppfamily\0", L"etppfamily", name, file)) return;
+    int count = 0;
+    IoResult r = Backup::WriteFamily(*accounts, today.ToString(), file, count);
+    if (r.ok) {
+        SetStatus(StatusLevel::Success, "Saved " + std::to_string(count) + " login(s) to " + Paths::ToUtf8(file) +
+                                            ". Each one opens only with its own password.");
+    } else {
+        SetStatus(StatusLevel::Error, "Family backup failed: " + r.message);
+    }
+}
+
+void App::AddFamilyBackup(const std::string& text) {
+    Backup::FamilyResult res;
+    IoResult r = Backup::AddFamily(text, *accounts, res);
+    if (!r.ok) {
+        SetStatus(StatusLevel::Error, r.message);
+        return;
+    }
+    anyAccounts = accounts->HasAnyAccount();
+    std::string names;
+    for (size_t i = 0; i < res.added.size(); i++) names += (i ? ", " : "") + res.added[i];
+    if (res.added.empty()) {
+        SetStatus(StatusLevel::Info, "No logins were added: they are already on this PC.", res.skipped);
+    } else {
+        SetStatus(res.skipped.empty() ? StatusLevel::Success : StatusLevel::Warning,
+                  "Added " + std::to_string(res.added.size()) + " login(s): " + names +
+                      ". Each person logs in with their own password." +
+                      (res.skipped.empty() ? std::string() : " Some were skipped - see Details."),
+                  res.skipped);
+    }
+}
+
+void App::PickBackupAtLogin() {
+    fs::path file;
+    if (!Ui::OpenFileDialog(L"Backups (*.etppbackup;*.etppfamily)\0*.etppbackup;*.etppfamily\0All files (*.*)\0*.*\0", file)) return;
+    auto text = std::make_shared<std::string>();
+    IoResult r = ReadWholeFile(file, *text);
+    if (!r.ok) {
+        auth.error = "Could not read the file: " + r.message;
+        return;
+    }
+    const std::string head = text->substr(0, 4096);
+    if (Backup::LooksLikeFamily(head)) {
+        AddFamilyBackup(*text);
+        auth.Show(AuthScreen::Page::Login);
+        return;
+    }
+    Backup::Info info;
+    if (!Backup::LooksLikeBackup(head) || !Backup::ReadInfo(*text, info)) {
+        SetStatus(StatusLevel::Warning, "That is not an encrypted backup. For an older, unprotected backup: create a login "
+                                        "first, then choose File > Restore from Backup.");
+        return;
+    }
+    gateBackupText = text;
+    auth.Show(AuthScreen::Page::OpenBackup);
+    auth.backupLabel = "Backup of \"" + info.loginId + "\"" + (info.createdAt.empty() ? "" : " from " + info.createdAt) + ".";
+}
+
+void App::ImportBackupAtLogin() {
+    if (!gateBackupText) return;
+    const std::string& text = *gateBackupText;
+    std::string error;
+    bool idTaken = false;
+    WipeSessionData();
+    if (!accounts->ImportLogin(Backup::AccountRecord(text), auth.password, auth.needNewId ? auth.newLoginId : std::string(),
+                               session, error, idTaken)) {
+        auth.error = error;
+        auth.needNewId = auth.needNewId || idTaken;
+        Vault::Wipe(auth.password);
+        return;
+    }
+    anyAccounts = true;
+    // Decrypt the data with the same secret and save it, encrypted, in the new login.
+    std::string json;
+    IoResult opened = Backup::Open(text, auth.password, json);
+    std::string greeting;
+    if (opened.ok) {
+        LedgerData data;
+        JsonIO::LoadReport report;
+        JsonIO::BackupExtras extras;
+        IoResult parsed = JsonIO::ParseBackupText(std::move(json), data, report, extras);
+        if (parsed.ok) {
+            tracker.ReplaceAll(std::move(data));
+            if (extras.hasRules) categorizer.ReplaceRules(extras.rules);
+            else categorizer.ResetToDefaults();
+            if (extras.hasSettings && !extras.theme.empty()) {
+                requestedTheme = ThemeManager::ThemeFromName(extras.theme);
+                themeChangeRequested = true;
+                settings.theme = ThemeManager::ThemeName(requestedTheme);
+                SaveSettings();
+            }
+            tracker.MarkDirty();
+            SaveLedger(true);
+            SaveCategorizer();
+            greeting = "Welcome back, " + session.LoginId() + ". " + std::to_string(tracker.GetExpenseCount()) +
+                       " transaction(s) restored from your backup. Your password and recovery key are the same as before.";
+        } else {
+            greeting = "Your login was set up, but the backup's data could not be read: " + parsed.message;
+        }
+    } else {
+        greeting = "Your login was set up, but the backup's data could not be opened: " + opened.message;
+    }
+    Vault::Wipe(json);
+    gateBackupText.reset();
+    auth.Show(AuthScreen::Page::Login);   // the app opens (logged in)
+    OnUnlocked();                          // reads the saved data back from disk
+    SetStatus(opened.ok ? StatusLevel::Success : StatusLevel::Warning, greeting);
+}
+
+// ── File > Account ────────────────────────────────────────────────
+
+void App::ClearAccountFields() {
+    Vault::Wipe(acctCurrent);
+    Vault::Wipe(acctNew);
+    Vault::Wipe(acctRepeat);
+    Vault::Wipe(acctNewKey);
+    acctConfirmId.clear();
+    acctError.clear();
+    acctKeySaved = false;
+    acctShow = false;
+}
+
+void App::OpenAccountDialog(AccountDialog which) {
+    ClearAccountFields();
+    accountDialog = which;
+    openAccountDialog = true;
+}
+
+void App::RenderAccountModal() {
+    const char* title = accountDialog == AccountDialog::ChangePassword   ? "Change password###account"
+                      : accountDialog == AccountDialog::NewRecoveryKey ? "New recovery key###account"
+                                                                         : "Delete this login###account";
+    if (openAccountDialog) {
+        ImGui::OpenPopup("###account");
+        openAccountDialog = false;
+    }
+    const float u = ImGui::GetFontSize();
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(u * 28, 0), ImGuiCond_Appearing);
+    if (!ImGui::BeginPopupModal(title, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+    const ThemeTokens& tk = ThemeManager::Tokens();
+    const ImGuiInputTextFlags pw = acctShow ? ImGuiInputTextFlags_None : ImGuiInputTextFlags_Password;
+    auto field = [&](const char* label, const char* id, std::string& value, ImGuiInputTextFlags flags) {
+        ImGui::TextUnformatted(label);
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        ImGui::InputText(id, &value, flags);
+    };
+    bool close = false;
+
+    if (accountDialog == AccountDialog::ChangePassword) {
+        if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+        field("Current password", "##cur", acctCurrent, pw);
+        field("New password (at least 8 characters)", "##new", acctNew, pw);
+        const int strength = AccountStore::PasswordStrength(acctNew);
+        static const char* const kLabels[] = {"At least 8 characters", "Weak: longer is safer", "Okay", "Strong"};
+        Ui::ColoredProgressBar(acctNew.empty() ? 0.0f : 0.25f + 0.25f * static_cast<float>(strength),
+                               strength <= 1 ? tk.danger : strength == 2 ? tk.warning : tk.success, ImVec2(-FLT_MIN, u * 0.4f), "");
+        Ui::MutedText("%s", kLabels[std::clamp(strength, 0, 3)]);
+        field("Repeat new password", "##rep", acctRepeat, pw);
+        ImGui::Checkbox("Show passwords", &acctShow);
+        Ui::MutedText("Your recovery key keeps working. Your data does not need to be encrypted again.");
+        Ui::ErrorText(acctError);
+        ImGui::Spacing();
+        if (ImGui::Button("Change password", ImVec2(u * 10, 0)) || Ui::SubmitShortcutPressed()) {
+            std::string err;
+            if (acctRepeat != acctNew) {
+                acctError = "The two new passwords are not the same.";
+            } else if (accounts->ChangePassword(session, acctCurrent, acctNew, err)) {
+                SetStatus(StatusLevel::Success, "Your password was changed. Use the new one next time you log in.");
+                close = true;
+            } else {
+                acctError = err;
+            }
+        }
+    } else if (accountDialog == AccountDialog::NewRecoveryKey) {
+        if (acctNewKey.empty()) {
+            ImGui::TextWrapped("A new recovery key replaces the old one: the old key stops working. Use this if your "
+                               "old key was lost or someone else may have seen it.");
+            ImGui::Spacing();
+            if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+            field("Your password", "##cur", acctCurrent, pw);
+            Ui::ErrorText(acctError);
+            ImGui::Spacing();
+            if (ImGui::Button("Create new key", ImVec2(u * 10, 0)) || Ui::SubmitShortcutPressed()) {
+                std::string err, key;
+                if (accounts->ReplaceRecoveryKey(session, acctCurrent, key, err)) {
+                    acctNewKey = std::move(key);
+                    acctError.clear();
+                    Vault::Wipe(acctCurrent);
+                } else {
+                    acctError = err;
+                }
+            }
+        } else {
+            ImGui::TextWrapped("Your new recovery key. It is shown only now; the old one no longer works.");
+            ImGui::Spacing();
+            ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 1.45f);
+            ImGui::TextColored(tk.accent, "%s", acctNewKey.c_str());
+            ImGui::PopFont();
+            ImGui::Spacing();
+            if (ImGui::Button("Copy", ImVec2(u * 6, 0))) ImGui::SetClipboardText(acctNewKey.c_str());
+            ImGui::SameLine();
+            if (ImGui::Button("Save as a text file...", ImVec2(u * 11, 0))) {
+                std::string key = acctNewKey;
+                Queue([this, key]() mutable {
+                    SaveRecoveryKeyFile(key);
+                    Vault::Wipe(key);
+                });
+            }
+            Ui::MutedText("Keep it somewhere other than this PC.");
+            Ui::ErrorText(acctError);
+            ImGui::Checkbox("I have saved my new recovery key", &acctKeySaved);
+            ImGui::BeginDisabled(!acctKeySaved);
+            if (ImGui::Button("Done", ImVec2(u * 10, 0))) {
+                SetStatus(StatusLevel::Success, "Your new recovery key is active. The old one no longer works.");
+                close = true;
+            }
+            ImGui::EndDisabled();
+        }
+    } else if (accountDialog == AccountDialog::DeleteLogin) {
+        ImGui::TextColored(tk.danger, "This deletes the login \"%s\" and all of its data from this PC.", session.LoginId().c_str());
+        ImGui::TextWrapped("Other logins are not affected. Backups you exported are not deleted. This cannot be undone.");
+        ImGui::Spacing();
+        if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+        field("Type your Login ID to confirm", "##confirmId", acctConfirmId, ImGuiInputTextFlags_None);
+        field("Your password", "##cur", acctCurrent, ImGuiInputTextFlags_Password);
+        Ui::ErrorText(acctError);
+        ImGui::Spacing();
+        std::string typed, ignore;
+        AccountStore::ValidateLoginId(acctConfirmId, typed, ignore);
+        const bool idMatches = Utils::ToLower(typed) == Utils::ToLower(session.LoginId());
+        ImGui::BeginDisabled(!idMatches || acctCurrent.empty());
+        if (Ui::DangerButton("Delete my login", ImVec2(u * 10, 0))) {
+            std::string err;
+            const std::string name = session.LoginId();
+            if (accounts->Delete(session, acctCurrent, err)) {
+                WipeSessionData();
+                anyAccounts = accounts->HasAnyAccount();
+                auth.Show(anyAccounts ? AuthScreen::Page::Login : AuthScreen::Page::Choose);
+                SetStatus(StatusLevel::Info, "The login \"" + name + "\" and its data were deleted from this PC.");
+                ImGui::CloseCurrentPopup();
+                ImGui::EndPopup();
+                return;
+            }
+            Vault::Wipe(acctCurrent);
+            acctError = err;
+        }
+        ImGui::EndDisabled();
+    }
+
+    if (!close) {
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(u * 7, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) close = true;
+    }
+    if (close) {
+        ClearAccountFields();
+        accountDialog = AccountDialog::None;
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+}
+
 // ── Welcome screen & full backup ──────────────────────────────────
 
 void App::ExportFullBackup() {
     fs::path file;
     const Date today = Date::Today();
-    std::wstring name = L"ExpenseTrackerPlusPlus-Backup-" + Paths::FromUtf8(today.ToString()).wstring() + L".json";
-    if (!Ui::SaveFileDialog(L"Expense Tracker Plus Plus backup (*.json)\0*.json\0", L"json", name, file)) return;
-    IoResult r = JsonIO::SaveFullBackup(tracker, settings, categorizer, today, file);
+    std::wstring name = L"ExpenseTrackerPlusPlus-Backup-" + Paths::FromUtf8(session.LoginId()).wstring() + L"-" +
+                        Paths::FromUtf8(today.ToString()).wstring() + L".etppbackup";
+    if (!Ui::SaveFileDialog(L"Encrypted backup (*.etppbackup)\0*.etppbackup\0", L"etppbackup", name, file)) return;
+    std::string json = JsonIO::SerializeFullBackup(tracker, settings, categorizer, today);
+    IoResult r = Backup::Write(*accounts, session, json, today.ToString(), file);
+    Vault::Wipe(json);
     if (r.ok) {
-        SetStatus(StatusLevel::Success, "Full backup saved to " + Paths::ToUtf8(file) +
-                                            ". Copy this one file to your new computer and choose \"I have a backup\".");
+        SetStatus(StatusLevel::Success, "Encrypted backup saved to " + Paths::ToUtf8(file) +
+                                            ". It opens only with your password or recovery key.");
     } else {
         SetStatus(StatusLevel::Error, "Backup failed: " + r.message);
     }

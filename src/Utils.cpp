@@ -322,6 +322,19 @@ Date AddYears(const Date& d, long long years) {
     return r;
 }
 
+void StepMonth(int& year, int& month, int delta, int minYear, int maxYear) {
+    if (month == 0) {
+        long long y = static_cast<long long>(year) + delta;
+        if (y >= minYear && y <= maxYear) year = static_cast<int>(y);
+        return;
+    }
+    long long index = static_cast<long long>(year) * 12 + (month - 1) + delta;
+    long long y = index >= 0 ? index / 12 : -((-index + 11) / 12);
+    if (y < minYear || y > maxYear) return;
+    year = static_cast<int>(y);
+    month = static_cast<int>(index - y * 12) + 1;
+}
+
 Date EndOfMonth(int year, int month) {
     Date r;
     r.year = year;

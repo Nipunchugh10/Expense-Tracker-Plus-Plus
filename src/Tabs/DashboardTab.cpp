@@ -25,6 +25,69 @@ int PieSliceLabel(double value, char* buff, int size, void* userData) {
 
 } // namespace
 
+// One box with everything that needs a look, each with a button that goes there.
+// Nothing is drawn when all is fine.
+void DashboardTab::RenderAttention(AppContext& ctx) {
+    const ExpenseTracker& tracker = *ctx.tracker;
+    const ThemeTokens& tk = ThemeManager::Tokens();
+
+    const int nowMin = Date::NowMinutes();
+    std::vector<std::pair<long long, std::string>> soon;
+    int toRecord = 0;
+    for (auto& r : tracker.GetRecurringRules()) {
+        toRecord += static_cast<int>(tracker.GetUnrecordedRenewals(r, ctx.today, nowMin, 1).size());
+        Date next;
+        if (!r.IsActive() || !r.NextRenewal(ctx.today, nowMin, next)) continue;
+        long long days = Utils::DaysBetween(ctx.today, next);
+        if (days > 7) continue;
+        std::string when = days == 0 ? "today at " + r.TimeString()
+                         : days == 1 ? std::string("tomorrow") : "in " + std::to_string(days) + " days";
+        soon.emplace_back(days, r.GetDescription() + " " + when);
+    }
+    std::sort(soon.begin(), soon.end());
+    const int excluded = tracker.CountUnconvertible(selectedYear, selectedMonth);
+
+    const int lines = (toRecord > 0 ? 1 : 0) + (soon.empty() ? 0 : 1) + (excluded > 0 ? 1 : 0);
+    if (lines == 0) return;
+
+    ImVec4 bg = tk.warning;
+    bg.w = 0.10f;
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, bg);
+    const float h = ImGui::GetTextLineHeightWithSpacing() + ImGui::GetFrameHeightWithSpacing() * static_cast<float>(lines) +
+                    ImGui::GetStyle().WindowPadding.y * 2 - ImGui::GetStyle().ItemSpacing.y;
+    ImGui::BeginChild("##attention", ImVec2(0, h), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
+    ImGui::TextColored(tk.warning, "Needs your attention");
+
+    if (toRecord > 0) {
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(tk.danger, "%d subscription payment%s to record", toRecord, toRecord == 1 ? "" : "s");
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Review##due")) ctx.GoToTab(AppTab::Subscriptions);
+    }
+    if (!soon.empty()) {
+        std::string list;
+        for (size_t i = 0; i < soon.size(); i++) list += (i ? ", " : "") + soon[i].second;
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("Renewing soon:");
+        ImGui::SameLine();
+        ImGui::TextUnformatted(list.c_str());
+        ImGui::SameLine();
+        if (ImGui::SmallButton("See all##soon")) ctx.GoToTab(AppTab::Subscriptions);
+    }
+    if (excluded > 0) {
+        std::string text = excluded == 1
+            ? std::string("1 transaction is in a currency with no exchange rate, so it is left out of the totals.")
+            : std::to_string(excluded) + " transactions are in a currency with no exchange rate, so they are left out of the totals.";
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted(text.c_str());
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Add rate##rate")) ctx.OpenExchangeRates();
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleColor();
+    ImGui::Spacing();
+}
+
 void DashboardTab::Render(AppContext& ctx) {
     const ExpenseTracker& tracker = *ctx.tracker;
     const ThemeTokens& tk = ThemeManager::Tokens();
@@ -36,128 +99,73 @@ void DashboardTab::Render(AppContext& ctx) {
     }
 
     ImGui::Spacing();
-    Ui::YearInput("Year", selectedYear, u * 7);
-    ImGui::SameLine();
-    Ui::MonthCombo("Month", selectedMonth, true, u * 9);
+    Ui::MonthPicker("##dashPeriod", selectedYear, selectedMonth, true, ctx.today);
 
-    ImGui::SameLine(ImGui::GetContentRegionMax().x - u * 10);
+    const char* addLabel = "+ Add transaction";
+    const float addW = ImGui::CalcTextSize(addLabel).x + ImGui::GetStyle().FramePadding.x * 2;
+    ImGui::SameLine(ImGui::GetContentRegionMax().x - addW);
     ImGui::BeginDisabled(ctx.readOnly);
-    if (Ui::DangerButton("Reset Everything", ImVec2(u * 10, 0))) openResetConfirm = true;
+    if (ImGui::Button(addLabel)) ctx.OpenAddTransaction();
     ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Ctrl+N from any tab");
 
-    if (openResetConfirm) {
-        ImGui::OpenPopup("Reset All Data?");
-        openResetConfirm = false;
-    }
-    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-    if (ImGui::BeginPopupModal("Reset All Data?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-        ImGui::Text("This deletes ALL data:");
-        ImGui::BulletText("All transactions");
-        ImGui::BulletText("All subscriptions");
-        ImGui::BulletText("All budgets and goals");
-        ImGui::BulletText("Custom exchange rates");
-        ImGui::Spacing();
-        Ui::MutedText("A timestamped backup of the current data is written first.");
-        ImGui::Spacing();
-        if (Ui::DangerButton("Yes, reset everything", ImVec2(u * 12, 0))) {
-            if (ctx.requestReset) ctx.requestReset();
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Cancel", ImVec2(u * 7, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::EndPopup();
-    }
-
-    ImGui::Separator();
     ImGui::Spacing();
+    RenderAttention(ctx);
 
-    // Mixed-currency guard (P0-C5)
-    int excluded = tracker.CountUnconvertible(selectedYear, selectedMonth);
-    if (excluded > 0) {
-        ImGui::TextColored(tk.warning,
-                           "%d transaction(s) use a currency without an exchange rate and are not included below. "
-                           "Add the rate under Tools > Exchange Rates.", excluded);
-        ImGui::Spacing();
-    }
-
-    // ── Cash-flow KPIs (Step 4) ──
+    // ── Cash-flow cards ──
     Totals income = tracker.GetTotal(selectedYear, selectedMonth, TransactionType::Income);
     Totals expense = tracker.GetTotal(selectedYear, selectedMonth, TransactionType::Expense);
+    Totals saved = tracker.GetTotal(selectedYear, selectedMonth, TransactionType::Savings);
     Money net = income.amount - expense.amount;
     auto rate = tracker.GetSavingsRate(selectedYear, selectedMonth);
 
     const float gap = ImGui::GetStyle().ItemSpacing.x;
     const float cardW = (ImGui::GetContentRegionAvail().x - gap * 3) / 4.0f;
-    const float cardH = u * 5.2f;
+    const float cardH = u * 6.2f;   // title, value, bar and one note line
     std::string period = selectedMonth > 0 ? std::string(Ui::kMonthNames[selectedMonth - 1]) + " " + std::to_string(selectedYear)
                                            : "Year " + std::to_string(selectedYear);
 
-    Ui::KpiCard("##kpiIncome", "Total Income", MoneyUtil::Format(income.amount, base), tk.income, cardW, cardH, period.c_str());
+    Ui::KpiCard("##kpiIncome", "Income", MoneyUtil::Format(income.amount, base), tk.income, cardW, cardH, period.c_str());
     ImGui::SameLine();
-    Ui::KpiCard("##kpiExpense", "Total Expenses", MoneyUtil::Format(expense.amount, base), tk.expense, cardW, cardH, period.c_str());
+
+    // Spent, with the monthly budget as a bar when there is one.
+    if (selectedMonth > 0 && tracker.GetBudgetManager().HasOverallBudget(selectedYear, selectedMonth)) {
+        Money budget = tracker.GetBudgetManager().GetOverallBudget(selectedYear, selectedMonth);
+        Money left = budget - expense.amount;
+        std::string note = left >= 0 ? MoneyUtil::Format(left, base) + " left of " + MoneyUtil::Format(budget, base)
+                                     : "Over budget by " + MoneyUtil::Format(-left, base);
+        float fraction = budget > 0 ? static_cast<float>(static_cast<double>(expense.amount) / static_cast<double>(budget)) : 1.0f;
+        const ImVec4& barColor = left < 0 ? tk.danger : fraction >= 0.75f ? tk.warning : tk.success;
+        Ui::KpiCard("##kpiExpense", "Spent", MoneyUtil::Format(expense.amount, base), tk.expense, cardW, cardH, note.c_str(),
+                    std::min(fraction, 1.0f), &barColor);
+    } else {
+        Ui::KpiCard("##kpiExpense", "Spent", MoneyUtil::Format(expense.amount, base), tk.expense, cardW, cardH,
+                    selectedMonth > 0 ? "No budget set for this month" : period.c_str());
+    }
     ImGui::SameLine();
-    Ui::KpiCard("##kpiNet", "Net Cash Flow", MoneyUtil::Format(net, base), net >= 0 ? tk.success : tk.danger, cardW, cardH,
-                net >= 0 ? "Surplus" : "Deficit");
+
+    std::string leftNote = saved.amount > 0 ? "Saved " + MoneyUtil::Format(saved.amount, base) + ", " +
+                                                  MoneyUtil::Format(net - saved.amount, base) + " still free"
+                         : net >= 0 ? std::string("Income minus spending") : std::string("You spent more than you earned");
+    Ui::KpiCard("##kpiNet", "Left over", MoneyUtil::Format(net, base), net >= 0 ? tk.success : tk.danger, cardW, cardH,
+                leftNote.c_str());
     ImGui::SameLine();
     if (rate) {
         char buf[32];
         std::snprintf(buf, sizeof(buf), "%.1f%%", *rate);
         float fraction = static_cast<float>(std::clamp(*rate, 0.0, 100.0) / 100.0);
         const ImVec4& color = *rate < 0 ? tk.danger : *rate < 10 ? tk.warning : tk.success;
-        Ui::KpiCard("##kpiRate", "Savings Rate", buf, color, cardW, cardH, nullptr, fraction, &color);
+        Ui::KpiCard("##kpiRate", "Savings rate", buf, color, cardW, cardH, "of your income not spent", fraction, &color);
     } else {
-        Ui::KpiCard("##kpiRate", "Savings Rate", "N/A", tk.muted, cardW, cardH, "No income recorded");
-    }
-
-    Totals saved = tracker.GetTotal(selectedYear, selectedMonth, TransactionType::Savings);
-    if (saved.amount > 0) {
-        ImGui::TextColored(tk.savings, "Saved %s %s: %s set aside as savings. Left after spending and savings: %s.",
-                           selectedMonth > 0 ? "in" : "during", period.c_str(), MoneyUtil::Format(saved.amount, base).c_str(),
-                           MoneyUtil::Format(net - saved.amount, base).c_str());
-    }
-
-    if (selectedMonth > 0 && tracker.GetBudgetManager().HasOverallBudget(selectedYear, selectedMonth)) {
-        Money budget = tracker.GetBudgetManager().GetOverallBudget(selectedYear, selectedMonth);
-        Money left = budget - expense.amount;
-        ImGui::TextColored(left >= 0 ? tk.success : tk.danger, "Monthly budget: %s of %s %s",
-                           MoneyUtil::Format(left >= 0 ? left : -left, base).c_str(),
-                           MoneyUtil::Format(budget, base).c_str(), left >= 0 ? "remaining" : "OVER");
-    }
-
-    // Subscription reminders: shown whether auto-record is on or off.
-    {
-        const int nowMin = Date::NowMinutes();
-        std::vector<std::pair<long long, std::string>> soon;
-        int toRecord = 0;
-        for (auto& r : tracker.GetRecurringRules()) {
-            toRecord += static_cast<int>(tracker.GetUnrecordedRenewals(r, ctx.today, nowMin, 1).size());
-            Date next;
-            if (!r.IsActive() || !r.NextRenewal(ctx.today, nowMin, next)) continue;
-            long long days = Utils::DaysBetween(ctx.today, next);
-            if (days > 7) continue;
-            std::string when = days == 0 ? "today at " + r.TimeString()
-                             : std::to_string(days) + (days == 1 ? " day" : " days");
-            soon.emplace_back(days, r.GetDescription() + " (" + when + ")");
-        }
-        std::sort(soon.begin(), soon.end());
-        if (!soon.empty()) {
-            std::string list;
-            for (size_t i = 0; i < soon.size(); i++) list += (i ? ", " : "") + soon[i].second;
-            ImGui::TextColored(tk.warning, "Renewing within 7 days: %s", list.c_str());
-        }
-        if (toRecord > 0) {
-            ImGui::TextColored(tk.danger, "%d subscription payment(s) are due and not recorded yet - see the Subscriptions tab.",
-                               toRecord);
-        }
+        Ui::KpiCard("##kpiRate", "Savings rate", "-", tk.muted, cardW, cardH, "No income recorded");
     }
 
     ImGui::Spacing();
 
     // ── Charts ──
     const float halfW = (ImGui::GetContentRegionAvail().x - gap) / 2.0f;
-    const float chartH = std::max(u * 16.0f, ImGui::GetContentRegionAvail().y * 0.52f);
+    // Charts take what is left after room for about six recent transactions.
+    const float chartH = std::max(u * 12.0f, ImGui::GetContentRegionAvail().y - u * 11.0f);
 
     ImGui::BeginChild("##PieSection", ImVec2(halfW, chartH), ImGuiChildFlags_Borders);
     ImGui::Text("Spending by category (%s)", period.c_str());
@@ -166,9 +174,12 @@ void DashboardTab::Render(AppContext& ctx) {
         std::vector<std::pair<std::string, Money>> sorted(breakdown.begin(), breakdown.end());
         std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
 
-        // The default colormap has 10 colours: keep the 9 largest categories and
-        // fold the rest into "Other" so no two slices share a colour.
-        constexpr size_t kMaxSlices = 9;
+        // The default colormap has 10 colours: keep at most the 9 largest categories and fold the
+        // rest into "Other" so no two slices share a colour. On short windows keep only as many
+        // as the legend can show without being cut off.
+        const float rowH = ImGui::GetTextLineHeightWithSpacing();
+        const float legendRows = (chartH - rowH * 2.0f - ImGui::GetStyle().WindowPadding.y * 2.0f) / rowH;
+        const size_t kMaxSlices = static_cast<size_t>(std::clamp(static_cast<int>(legendRows) - 1, 3, 9));
         if (sorted.size() > kMaxSlices + 1) {
             Money other = 0;
             for (size_t i = kMaxSlices; i < sorted.size(); i++) other += sorted[i].second;
@@ -252,7 +263,11 @@ void DashboardTab::Render(AppContext& ctx) {
     std::vector<const Expense*> recent = tracker.GetRecentTransactions(10);   // cached per change
 
     if (recent.empty()) {
-        ImGui::TextDisabled("No transactions yet. Add some from the Expenses tab.");
+        ImGui::TextDisabled("No transactions yet.");
+        ImGui::SameLine();
+        ImGui::BeginDisabled(ctx.readOnly);
+        if (ImGui::SmallButton("Add your first one")) ctx.OpenAddTransaction();
+        ImGui::EndDisabled();
     } else if (ImGui::BeginTable("##Recent", 5, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY,
                                  ImVec2(0, std::max(u * 6.0f, ImGui::GetContentRegionAvail().y - 4)))) {
         ImGui::TableSetupColumn("Date", ImGuiTableColumnFlags_WidthFixed);

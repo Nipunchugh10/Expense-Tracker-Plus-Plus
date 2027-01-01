@@ -1,5 +1,37 @@
 # Changelog
 
+## 2.1.0 (2027-01-01)
+
+### Added: logins and encryption
+- **Logins.** On first start you create a Login ID and password. Several people can share one PC, each with their own login and separate data. The app always opens on the login screen; closing it logs you out.
+- **Your data is encrypted** with AES-256 (Windows' built-in cryptography). The key comes from your password (PBKDF2-SHA256, 600,000 rounds). Your password is never stored. Copied data files cannot be read without it, and a changed or swapped file is refused.
+- **Recovery key.** Shown once when you create a login (Copy, or Save as a text file). **Forgot password?** on the login screen sets a new password with it, and then gives you a new recovery key.
+- **Lock**: the red Lock button at the right end of the tabs, **Ctrl+L** or **File > Lock**. It saves, removes your data and keys from memory and returns to the login screen.
+- **Updating from 2.0.x**: a one-time "Protect your data" screen. Your data moves into the login you create, is encrypted and checked, and only then are the old unencrypted files deleted (the Store version can also delete the old copy in `%APPDATA%`).
+- **Encrypted backups** (`.etppbackup`): File > Export Backup (encrypted). A backup opens only with its login's password or recovery key, on any PC.
+- **Moving to a new PC**: "Moving from another computer? Open a backup" on the login screen recreates your login with the same password and recovery key, and restores your data, category rules and theme.
+- **Family backup** (`.etppfamily`): File > Back Up All Logins on This PC copies every login, still encrypted. Opening it on another PC adds all the logins; each opens only with its own password.
+- **Every export asks for your password.** CSV, JSON and report exports also warn that the file will not be protected.
+- **File > Account**: Change Password, Get a New Recovery Key, Delete This Login.
+
+### Changed: simpler screens
+- **One-click month picker** (◀ November 2026 ▶) on the Dashboard, Budget, Analytics and the report window.
+- **Dashboard**: + Add transaction button; one "Needs your attention" box with Review, See all and Add rate buttons; cards renamed Income, Spent (with the monthly budget bar), Left over and Savings rate; the pie keeps its legend inside the space by folding small categories into "Other".
+- **Faster forms**: the cursor starts in the first box; amount boxes start empty and accept 12.50, 12,50, 1,234.56 or 1.234,56; **Add & next** keeps the Add window open; Enter saves; **Ctrl+N** adds a transaction from any tab.
+- **Expenses**: filters in one row with a Period choice (This month, Last month, This year, Last year, Custom dates) and More filters; ID and Currency columns removed, amounts right-aligned; double-click a row to edit, right-click to Duplicate; footer in plain words.
+- **Subscriptions**: table with 7 columns instead of 10; "Paused" and "Ended" shown as tags; time of day, end date, active and note under More options.
+- **Budget**: × removes a category budget; status words On track / Close to limit / Over by; empty boxes instead of 0.00.
+- **Goals**: Add money and Take out buttons; new goals get the next colour automatically.
+- **Plain words** across the app (for example "Left over" instead of "Net Cash Flow", "Everyday spending per day" instead of "Discretionary burn / day").
+- **Undo / Redo buttons** in the status bar; **Help > Keyboard Shortcuts** (F1).
+- **Reset Everything** moved from the Dashboard to the File menu. Its backup copy is encrypted.
+- The welcome screen's "I have a backup" button is replaced by the login screen's "Open a backup" link and File > Restore from Backup.
+
+### Compatibility
+- Data now lives in `accounts\<login>\ledger.etpp` (encrypted) instead of `expenses.json`. The ledger format inside the encryption is unchanged.
+- File > Restore from Backup still opens old unencrypted backups and `expenses.json` files, with a warning to delete them afterwards.
+- Older app versions cannot open 2.1 data. Keep a 2.0 backup if you may need to go back.
+
 ## 2.0.4 (2026-11-08)
 
 ### Fixed

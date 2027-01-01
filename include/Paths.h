@@ -17,10 +17,15 @@ namespace Paths {
     std::filesystem::path DataDir();
     std::filesystem::path LedgerFile();          // expenses.json
     std::filesystem::path SettingsFile();        // settings.json
-    std::filesystem::path CategoryRulesFile();   // category_rules.json
+    std::filesystem::path CategoryRulesFile();   // category_rules.json (before 2.1)
+    std::filesystem::path AccountsDir();         // accounts\<login folder>\ (2.1: encrypted data)
+    bool HasAccounts();                          // at least one login folder exists
+    // Store version only: the unprotected copy the downloaded version left in %APPDATA%, or empty.
+    std::filesystem::path OldAppDataCopy();
 
     // Copies a ledger from older locations (<cwd>/data, <exe dir>/data) when
     // the data directory has none yet. Returns a message, or "" if nothing moved.
+    // Does nothing once logins exist, so deleted unprotected files never come back.
     std::string MigrateLegacyLocations();
 
     // "<stem>.<tag>-YYYYMMDD-HHMMSS<ext>" next to `file`.

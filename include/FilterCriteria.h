@@ -3,6 +3,13 @@
 #include "Expense.h"
 #include "Validation.h"
 
+// Ready-made date ranges for the Expenses filter.
+enum class PeriodPreset { AllTime, ThisMonth, LastMonth, ThisYear, LastYear, Custom };
+
+// The dates a preset covers, relative to `today`. AllTime and Custom leave from/to unchanged
+// and return false (no preset range).
+bool PresetRange(PeriodPreset preset, const Date& today, Date& from, Date& to);
+
 struct FilterCriteria {
     std::string searchText;
     Date        dateFrom = {Validation::kMinYear, 1, 1};

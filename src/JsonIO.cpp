@@ -562,6 +562,10 @@ IoResult LoadBackupFile(const std::filesystem::path& filepath, LedgerData& out, 
     std::string text;
     IoResult r = ReadWholeFile(filepath, text);
     if (!r.ok) return r;
+    return ParseBackupText(std::move(text), out, report, extras);
+}
+
+IoResult ParseBackupText(std::string text, LedgerData& out, LoadReport& report, BackupExtras& extras) {
     if (text.size() >= 3 && text.compare(0, 3, "\xEF\xBB\xBF") == 0) text.erase(0, 3);
     if (Utils::Trim(text).empty()) return IoResult::Fail("The file is empty.");
 

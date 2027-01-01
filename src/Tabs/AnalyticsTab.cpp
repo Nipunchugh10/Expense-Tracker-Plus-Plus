@@ -33,9 +33,7 @@ void AnalyticsTab::Render(AppContext& ctx) {
         forecastMonth = ctx.today.month;
     }
     ImGui::Spacing();
-    Ui::YearInput("Year", selectedYear, u * 7);
-    ImGui::SameLine();
-    Ui::MonthCombo("Forecast month", forecastMonth, false, u * 9);
+    Ui::MonthPicker("##analyticsPeriod", selectedYear, forecastMonth, false, ctx.today);
     ImGui::SameLine();
     Ui::MutedText("All amounts in %s.", ctx.tracker->GetBaseCurrency().c_str());
     ImGui::Separator();
@@ -62,29 +60,29 @@ void AnalyticsTab::RenderForecast(AppContext& ctx) {
     const int y = selectedYear, m = forecastMonth;
 
     ForecastResult f = tracker.ComputeForecast(y, m, ctx.today);
-    ImGui::Text("Month-end run-rate forecast - %s %d", Ui::kMonthNames[m - 1], y);
+    ImGui::Text("Where %s %d is heading", Ui::kMonthNames[m - 1], y);
 
     if (f.kind == ForecastResult::Kind::Future) {
-        Ui::MutedText("This month has not started yet. Scheduled bills so far: %s.",
+        Ui::MutedText("This month has not started yet. Subscriptions due so far: %s.",
                       MoneyUtil::Format(f.scheduledRemaining, base).c_str());
     }
 
     // Stats strip
     const float gap = ImGui::GetStyle().ItemSpacing.x;
     const float w = (ImGui::GetContentRegionAvail().x - gap * 3) / 4.0f;
-    const float h = u * 4.4f;
-    Ui::KpiCard("##fSpent", f.kind == ForecastResult::Kind::Past ? "Spent (whole month)" : "Spent so far",
+    const float h = u * 5.4f;   // title, value and one note line
+    Ui::KpiCard("##fSpent", f.kind == ForecastResult::Kind::Past ? "Spent in the whole month" : "Spent so far",
                 MoneyUtil::Format(f.spentToDate, base), tk.text, w, h);
     ImGui::SameLine();
-    Ui::KpiCard("##fVel", "Discretionary burn / day", MoneyUtil::Format(f.dailyVelocity, base), tk.accent, w, h,
-                "excludes recurring bills");
+    Ui::KpiCard("##fVel", "Everyday spending per day", MoneyUtil::Format(f.dailyVelocity, base), tk.accent, w, h,
+                "not counting subscriptions");
     ImGui::SameLine();
-    Ui::KpiCard("##fSched", "Scheduled bills remaining", MoneyUtil::Format(f.scheduledRemaining, base), tk.warning, w, h);
+    Ui::KpiCard("##fSched", "Subscriptions still to pay", MoneyUtil::Format(f.scheduledRemaining, base), tk.warning, w, h);
     ImGui::SameLine();
     bool over = f.hasBudget && f.projectedTotal > f.budget;
-    Ui::KpiCard("##fProj", f.kind == ForecastResult::Kind::Past ? "Month total" : "Projected month-end",
+    Ui::KpiCard("##fProj", f.kind == ForecastResult::Kind::Past ? "Month total" : "Expected by month-end",
                 MoneyUtil::Format(f.projectedTotal, base), over ? tk.danger : tk.success, w, h,
-                f.hasBudget ? ("Budget " + MoneyUtil::Format(f.budget, base)).c_str() : "No budget set");
+                f.hasBudget ? ("Budget: " + MoneyUtil::Format(f.budget, base)).c_str() : "No budget set");
 
     // Warning card
     if (f.hasBudget && f.exhaustDay > 0) {
@@ -93,20 +91,20 @@ void AnalyticsTab::RenderForecast(AppContext& ctx) {
         ImGui::PushStyleColor(ImGuiCol_ChildBg, bg);
         ImGui::BeginChild("##fWarn", ImVec2(0, u * 2.4f), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
         if (f.alreadyExceeded) {
-            ImGui::TextColored(tk.danger, "Warning: the budget of %s was exceeded on the %s.",
+            ImGui::TextColored(tk.danger, "The budget of %s ran out on the %s.",
                                MoneyUtil::Format(f.budget, base).c_str(), Ordinal(f.exhaustDay).c_str());
         } else {
-            ImGui::TextColored(tk.danger, "Warning: at your current burn rate of %s/day, you will exhaust your budget by the %s.",
+            ImGui::TextColored(tk.danger, "Spending %s a day, you will use up your budget around the %s.",
                                MoneyUtil::Format(f.dailyVelocity, base).c_str(), Ordinal(f.exhaustDay).c_str());
         }
         ImGui::EndChild();
         ImGui::PopStyleColor();
     } else if (f.hasBudget && f.kind != ForecastResult::Kind::Past) {
-        ImGui::TextColored(tk.success, "On track: projected %s of the %s budget.", MoneyUtil::Format(f.projectedTotal, base).c_str(),
+        ImGui::TextColored(tk.success, "On track: about %s of the %s budget by month-end.", MoneyUtil::Format(f.projectedTotal, base).c_str(),
                            MoneyUtil::Format(f.budget, base).c_str());
     }
     if (f.excluded > 0) {
-        ImGui::TextColored(tk.warning, "%d item(s) without an exchange rate are not included.", f.excluded);
+        ImGui::TextColored(tk.warning, "%d item(s) in a currency with no exchange rate are not included.", f.excluded);
     }
 
     if (f.daysInMonth == 0 || ImGui::GetContentRegionAvail().x < 50) return;
@@ -126,14 +124,14 @@ void AnalyticsTab::RenderForecast(AppContext& ctx) {
             ImPlotSpec cone;
             cone.FillColor = tk.warning;
             cone.FillAlpha = 0.18f;
-            ImPlot::PlotShaded("Projection range", f.forecastDays.data(), f.forecastLow.data(), f.forecastHigh.data(),
+            ImPlot::PlotShaded("Likely range", f.forecastDays.data(), f.forecastLow.data(), f.forecastHigh.data(),
                                static_cast<int>(f.forecastDays.size()), cone);
             ImPlotSpec line;
             line.LineColor = tk.warning;
             line.LineWeight = 2.0f;
             line.Marker = ImPlotMarker_Circle;
             line.MarkerSize = 2.5f;
-            ImPlot::PlotLine("Forecast", f.forecastDays.data(), f.forecastCumulative.data(),
+            ImPlot::PlotLine("Expected", f.forecastDays.data(), f.forecastCumulative.data(),
                              static_cast<int>(f.forecastDays.size()), line);
         }
         if (!f.actualCumulative.empty()) {

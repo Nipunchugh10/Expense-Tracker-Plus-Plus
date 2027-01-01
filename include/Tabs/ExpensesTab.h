@@ -31,6 +31,9 @@ struct ExpenseForm {
 class ExpensesTab {
 public:
     void Render(AppContext& ctx);
+    // Drawn every frame outside the tab bar, so they also work from other tabs (Ctrl+N).
+    void RenderPopups(AppContext& ctx);
+    void OpenAdd(AppContext& ctx);
 
 private:
     void RenderFilterBar(AppContext& ctx);
@@ -43,17 +46,20 @@ private:
     void SortRows();
 
     FilterCriteria filter;
-    bool   useDateFilter = false;
-    Date   filterFrom;
+    PeriodPreset period = PeriodPreset::AllTime;
+    Date   filterFrom;        // used when period is Custom
     Date   filterTo;
     double filterMin = 0.0;
     double filterMax = 0.0;   // 0 = no maximum
+    bool   showMoreFilters = false;
     bool   filterInitialized = false;
 
     ExpenseForm addForm;
     ExpenseForm editForm;
     int  editID = 0;
     bool openAdd = false;
+    bool focusDescription = false;
+    std::string lastAdded;   // shown in the Add window after "Add & next"
     bool openEdit = false;
 
     int  deleteID = 0;

@@ -131,10 +131,27 @@ fs::path DataDir() {
 fs::path LedgerFile()        { return DataDir() / "expenses.json"; }
 fs::path SettingsFile()      { return DataDir() / "settings.json"; }
 fs::path CategoryRulesFile() { return DataDir() / "category_rules.json"; }
+fs::path AccountsDir()       { return DataDir() / "accounts"; }
+
+bool HasAccounts() {
+    std::error_code ec;
+    for (fs::directory_iterator it(AccountsDir(), ec), end; !ec && it != end; it.increment(ec)) {
+        if (it->is_directory(ec) && fs::exists(it->path() / "account.json", ec)) return true;
+    }
+    return false;
+}
+
+fs::path OldAppDataCopy() {
+    if (!IsPackaged() || DataDirOverridden() || RoamingAppData().empty()) return fs::path();
+    fs::path dir = RoamingAppData() / L"ExpenseTrackerPlusPlus";
+    std::error_code ec;
+    if (!fs::exists(dir / "expenses.json", ec) || fs::equivalent(dir, DataDir(), ec)) return fs::path();
+    return dir;
+}
 
 std::string MigrateLegacyLocations() {
     std::error_code ec;
-    if (fs::exists(LedgerFile(), ec)) return "";
+    if (fs::exists(LedgerFile(), ec) || HasAccounts()) return "";
 
     std::vector<fs::path> candidates;
     // The app was called "Expense Tracker Plus" before; its data folder is copied

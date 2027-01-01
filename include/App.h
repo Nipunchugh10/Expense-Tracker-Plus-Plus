@@ -7,7 +7,10 @@
 #include <thread>
 #include <string>
 #include <vector>
+#include "Accounts.h"
 #include "AppContext.h"
+#include "AuthScreen.h"
+#include "Backup.h"
 #include "AutoCategorizer.h"
 #include "CsvIO.h"
 #include "JsonIO.h"
@@ -53,6 +56,38 @@ private:
     void LoadLedger();
     bool SaveLedger(bool quiet);
     void SaveCategorizer();
+    void LoadCategorizer();
+
+    // Logins (release 2.1)
+    bool IsUnlocked() const { return session.IsOpen(); }
+    bool GateVisible() const { return !session.IsOpen() || auth.Current() == AuthScreen::Page::Recovery; }
+    std::filesystem::path LedgerPath() const { return session.Dir() / "ledger.etpp"; }
+    std::filesystem::path RulesPath() const { return session.Dir() / "rules.etpp"; }
+    void RenderGate();
+    void HandleAuthRequest(AuthScreen::Request request);
+    void OnUnlocked();
+    void ProtectExistingData();   // first start after updating: move the unencrypted data into a login
+    void SaveRecoveryKeyFile(const std::string& key);
+    void Lock();
+    void WipeSessionData();       // forget everything of the logged-in person (Lock, before a new login)
+
+    // Exports ask for the password again (release 2.1).
+    enum class PendingExport { None, FullBackup, Family, Csv, Json, ReportHtml, ReportMd };
+    void RequestExport(PendingExport what);
+    void RunExport(PendingExport what);
+    void RenderReauthModal();
+    void RenderBackupPasswordModal();
+    void OpenEncryptedBackup();
+    void ExportFamilyBackup();
+    void AddFamilyBackup(const std::string& text);
+    void PickBackupAtLogin();      // "Open a backup" on the login screens (new PC)
+    void ImportBackupAtLogin();
+
+    // File > Account (release 2.1)
+    enum class AccountDialog { None, ChangePassword, NewRecoveryKey, DeleteLogin };
+    void OpenAccountDialog(AccountDialog which);
+    void RenderAccountModal();
+    void ClearAccountFields();
     void SaveSettings();
     void RequestExit();
 
@@ -83,6 +118,8 @@ private:
     void RenderMenuBar();
     void RenderStatusBar();
     void RenderModals();
+    void RenderEraseModal();
+    void RenderShortcutsModal();
     void RenderLoadFailedModal();
     void RenderImportModals();
     void RenderDetectedSubscriptionsModal();
@@ -140,6 +177,7 @@ private:
     BudgetTab        budgetTab;
     GoalsTab         goalsTab;
     AnalyticsTab     analyticsTab;
+    int              requestedTab = -1;   // AppTab to select on the next frame, -1 = none
 
     std::vector<std::function<void()>> pending;   // applied after the frame's widgets (P0-E2)
 
@@ -205,9 +243,41 @@ private:
         double seconds = 0.0;
         std::filesystem::path file;
         JsonIO::BackupExtras extras;
+        std::string note;          // what kind of file it was (encrypted backup, own copy, unprotected)
+        bool unprotected = false;  // an old plain JSON file: suggest deleting it afterwards
+        bool wrongSecret = false;  // encrypted backup: password or recovery key was wrong
     };
     std::unique_ptr<RestoreLoad> pendingRestore;
     bool restoreFromWelcome = false;
+
+    // Re-checking the password before an export
+    PendingExport pendingExport = PendingExport::None;
+    bool openReauth = false;
+    std::string reauthPassword;
+    std::string reauthError;
+    // An encrypted backup waiting for its password
+    std::filesystem::path backupFile;
+    std::shared_ptr<const std::string> backupText;
+    Backup::Info backupInfo;
+    bool openBackupPassword = false;
+    std::string backupSecret;
+    std::string backupError;
+
+    // File > Account
+    AccountDialog accountDialog = AccountDialog::None;
+    bool openAccountDialog = false;
+    std::string acctCurrent, acctNew, acctRepeat, acctConfirmId, acctError, acctNewKey;
+    bool acctKeySaved = false;
+    bool acctShow = false;
+
+    // A backup opened from the login screen (moving to a new PC)
+    std::shared_ptr<const std::string> gateBackupText;
+
+    // Logins
+    std::unique_ptr<AccountStore> accounts;
+    Session session;
+    AuthScreen auth;
+    bool anyAccounts = false;
 
     // Welcome screen (first run, or View > Welcome Screen)
     WelcomeScreen welcome;
@@ -223,6 +293,8 @@ private:
 
     // Tool dialogs
     bool openRates = false;
+    bool openErase = false;
+    bool openShortcuts = false;
     bool openRules = false;
     bool openReport = false;
     bool openAbout = false;

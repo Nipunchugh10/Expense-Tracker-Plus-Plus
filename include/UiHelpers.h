@@ -11,8 +11,10 @@ namespace Ui {
 
     // Year selector clamped to the supported range.
     bool YearInput(const char* label, int& year, float width);
-    // month 1-12, or 0 = "All months" when allowAll.
-    bool MonthCombo(const char* label, int& month, bool allowAll, float width);
+    // One-click period picker: [<]  November 2026  [>]. The arrows move one month (or one year when
+    // month is 0 = "whole year", only offered when allowWholeYear). Clicking the name opens a
+    // small calendar of months with "This month". Returns true when the period changed.
+    bool MonthPicker(const char* id, int& year, int& month, bool allowWholeYear, const Date& today);
     // Year / month / day inputs; the day is clamped to the month length.
     bool DateInput(const char* id, Date& date);
     // Hour / minute inputs for a time of day stored as minutes (0..1439).
@@ -22,6 +24,15 @@ namespace Ui {
     bool CurrencyCombo(const char* label, std::string& code, const std::vector<std::string>& options, float width);
     // Text input with a dropdown of existing categories.
     bool CategoryInput(const char* label, std::string& category, const std::vector<std::string>& options, float width);
+
+    // Amount box: empty (grey hint) when the value is 0, selects its text when clicked, and accepts
+    // 12.50 / 12,50 / 1,234.56 / 1.234,56. Text that is not an amount sets the value to NaN, which the
+    // validators refuse, and shows a hint under the box. Returns true when the text changed.
+    bool AmountInput(const char* label, double& value, float width, const char* hint = "0.00");
+
+    // AmountInput that reports a value only when the edit is finished (Enter or click away), for
+    // values that are saved straight away. Empty = 0; text that is not an amount commits NaN.
+    bool CommitAmountInput(const char* id, double modelValue, double& committed, float width, const char* hint = "0.00");
 
     // A double input that reports a value only once the edit is finished
     // (focus lost or Enter), so partially typed numbers are never committed.

@@ -24,9 +24,9 @@ Health Classify(Money spent, Money limit) {
 void HealthTag(Health h, Money spent, Money limit, const std::string& base) {
     const ThemeTokens& tk = ThemeManager::Tokens();
     switch (h) {
-        case Health::NoBudget: Ui::Badge("No budget", tk.muted); break;
-        case Health::Safe:     Ui::Badge("Safe", tk.success); break;
-        case Health::Warning:  Ui::Badge("Warning", tk.warning); break;
+        case Health::NoBudget: break;
+        case Health::Safe:     Ui::Badge("On track", tk.success); break;
+        case Health::Warning:  Ui::Badge("Close to limit", tk.warning); break;
         case Health::Over:
             if (spent == limit) {
                 Ui::Badge("At limit", tk.danger);
@@ -63,9 +63,7 @@ void BudgetTab::Render(AppContext& ctx) {
     }
 
     ImGui::Spacing();
-    Ui::YearInput("Year", selectedYear, u * 7);
-    ImGui::SameLine();
-    Ui::MonthCombo("Month", selectedMonth, false, u * 9);
+    Ui::MonthPicker("##budgetPeriod", selectedYear, selectedMonth, false, ctx.today);
     ImGui::SameLine();
     Ui::MutedText("All budgets are in the base currency (%s).", base.c_str());
     const int y = selectedYear, m = selectedMonth;
@@ -77,11 +75,11 @@ void BudgetTab::Render(AppContext& ctx) {
     Money overall = bm.GetOverallBudget(y, m);
     Money spentTotal = tracker.GetMonthlyTotal(y, m);
     ImGui::AlignTextToFramePadding();
-    ImGui::Text("Overall budget for %s %d", Ui::kMonthNames[m - 1], y);
-    ImGui::SameLine(u * 16);
+    ImGui::TextUnformatted("Monthly budget");
+    ImGui::SameLine(u * 9);
     double committed;
     ImGui::BeginDisabled(ctx.readOnly);
-    if (Ui::CommitDoubleInput("##overall", MoneyUtil::ToMajor(overall), committed, u * 9)) {
+    if (Ui::CommitAmountInput("##overall", MoneyUtil::ToMajor(overall), committed, u * 9, "none")) {
         Money limit;
         std::string err;
         if (Validation::ValidateAmount(committed, limit, err)) {
@@ -95,7 +93,7 @@ void BudgetTab::Render(AppContext& ctx) {
     Health overallHealth = Classify(spentTotal, overall);
     char overlay[160];
     std::snprintf(overlay, sizeof(overlay), "%s / %s", MoneyUtil::Format(spentTotal, base).c_str(),
-                  overall > 0 ? MoneyUtil::Format(overall, base).c_str() : "no limit");
+                  overall > 0 ? MoneyUtil::Format(overall, base).c_str() : "no budget set");
     float fraction = overall > 0 ? static_cast<float>(static_cast<double>(spentTotal) / static_cast<double>(overall)) : 0.0f;
     Ui::ColoredProgressBar(fraction, HealthColor(overallHealth), ImVec2(u * 18, 0), overlay);
     ImGui::SameLine();
@@ -103,12 +101,12 @@ void BudgetTab::Render(AppContext& ctx) {
 
     Money catSum = bm.GetCategoryBudgetSum(y, m);
     if (overall > 0 && catSum > overall) {
-        ImGui::TextColored(tk.warning, "Category allocations (%s) exceed the overall budget by %s.",
+        ImGui::TextColored(tk.warning, "The category budgets (%s) add up to %s more than the monthly budget.",
                            MoneyUtil::Format(catSum, base).c_str(), MoneyUtil::Format(catSum - overall, base).c_str());
     }
     int excluded = tracker.CountUnconvertible(y, m);
     if (excluded > 0) {
-        ImGui::TextColored(tk.warning, "%d transaction(s) have no exchange rate and are not counted.", excluded);
+        ImGui::TextColored(tk.warning, "%d transaction(s) are in a currency with no exchange rate and are not counted.", excluded);
     }
 
     ImGui::Spacing();
@@ -125,9 +123,9 @@ void BudgetTab::Render(AppContext& ctx) {
                             ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingFixedFit;
     if (ImGui::BeginTable("##CatBudgets", 6, flags, ImVec2(0, tableH))) {
         ImGui::TableSetupColumn("Category", ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn("Budget allocated", ImGuiTableColumnFlags_WidthFixed, u * 9);
-        ImGui::TableSetupColumn("Actual spent");
-        ImGui::TableSetupColumn("Remaining");
+        ImGui::TableSetupColumn("Budget", ImGuiTableColumnFlags_WidthFixed, u * 9);
+        ImGui::TableSetupColumn("Spent");
+        ImGui::TableSetupColumn("Left");
         ImGui::TableSetupColumn("Progress", ImGuiTableColumnFlags_WidthFixed, u * 11);
         ImGui::TableSetupColumn("Status");
         ImGui::TableSetupScrollFreeze(0, 1);
@@ -152,7 +150,7 @@ void BudgetTab::Render(AppContext& ctx) {
             ImGui::TextUnformatted(display.c_str());
             ImGui::TableSetColumnIndex(1);
             ImGui::BeginDisabled(ctx.readOnly);
-            if (Ui::CommitDoubleInput("##limit", MoneyUtil::ToMajor(limit), committed, -FLT_MIN)) {
+            if (Ui::CommitAmountInput("##limit", MoneyUtil::ToMajor(limit), committed, -FLT_MIN, "none")) {
                 Money newLimit;
                 std::string err;
                 if (Validation::ValidateAmount(committed, newLimit, err)) {
@@ -179,10 +177,18 @@ void BudgetTab::Render(AppContext& ctx) {
                 std::snprintf(pctText, sizeof(pctText), "%.0f%%", pct);
                 Ui::ColoredProgressBar(static_cast<float>(pct / 100.0), HealthColor(h), ImVec2(-FLT_MIN, 0), pctText);
             } else {
-                ImGui::TextDisabled("set a budget");
+                ImGui::TextDisabled("no budget");
             }
             ImGui::TableSetColumnIndex(5);
             HealthTag(h, spent, limit, base);
+            if (limit > 0 && !ctx.readOnly) {
+                ImGui::SameLine();
+                if (ImGui::SmallButton("x")) {
+                    std::string cat = display;
+                    ctx.Defer([y, m, cat](ExpenseTracker& t) { t.SetCategoryBudget(y, m, cat, 0); return true; });
+                }
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Remove this budget");
+            }
             ImGui::PopID();
         }
         if (names.empty()) {
@@ -195,12 +201,14 @@ void BudgetTab::Render(AppContext& ctx) {
 
     // ── Add a category budget ──
     ImGui::BeginDisabled(ctx.readOnly);
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("Add a budget for");
+    ImGui::SameLine();
     Ui::CategoryInput("##newcat", newCategory, tracker.GetCategories(), u * 12);
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(u * 8);
-    ImGui::InputDouble("##newlimit", &newLimit, 0.0, 0.0, "%.2f");
+    Ui::AmountInput("##newlimit", newLimit, u * 8, "amount");
     ImGui::SameLine();
-    if (ImGui::Button("Set category budget")) {
+    if (ImGui::Button("Add")) {
         Money limit;
         addError.clear();
         if (Validation::NormalizeText(newCategory, Validation::kMaxCategoryBytes).empty()) {
@@ -216,13 +224,11 @@ void BudgetTab::Render(AppContext& ctx) {
         }
     }
     ImGui::EndDisabled();
-    ImGui::SameLine();
-    Ui::MutedText("Set a budget to 0 to remove it.");
     Ui::ErrorText(addError);
 
     // ── Year overview ──
     ImGui::Spacing();
-    ImGui::Text("%d overview", y);
+    ImGui::Text("%d at a glance", y);
     auto monthly = tracker.GetMonthlyTotals(y);
     if (ImGui::BeginTable("##YearOverview", 13, ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingStretchSame)) {
         ImGui::TableSetupColumn("");

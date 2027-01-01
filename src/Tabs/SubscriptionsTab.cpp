@@ -110,17 +110,13 @@ void SubscriptionsTab::Render(AppContext& ctx) {
     const ExpenseTracker& tracker = *ctx.tracker;
     ImGui::Spacing();
     ImGui::BeginDisabled(ctx.readOnly);
-    if (ImGui::Button("+ Add Subscription")) {
+    if (ImGui::Button("+ Add subscription")) {
         addForm.Reset(ctx.today, tracker.GetBaseCurrency());
         openAddModal = true;
     }
-    ImGui::SameLine();
-    if (ImGui::Button("Record due payments now")) {
-        if (ctx.requestRecurringGeneration) ctx.requestRecurringGeneration();
-    }
     ImGui::EndDisabled();
     ImGui::SameLine();
-    Ui::MutedText("Automatic subscriptions are recorded at their renewal time; the others are listed below for you.");
+    Ui::MutedText("Rent, streaming, phone plans, insurance: anything you pay again and again.");
     ImGui::Spacing();
 
     RenderSummaryCards(ctx);
@@ -157,12 +153,12 @@ void SubscriptionsTab::RenderSummaryCards(AppContext& ctx) {
     const float h = ImGui::GetFontSize() * 5.4f;   // room for the subtitle line
     Ui::KpiCard("##subCount", "Active subscriptions", std::to_string(activeCount), tk.accent, w, h);
     ImGui::SameLine();
-    Ui::KpiCard("##subMonthly", "Monthly fixed burn rate", MoneyUtil::Format(monthly, base), tk.expense, w, h,
-                "every period converted to a monthly amount");
+    Ui::KpiCard("##subMonthly", "Cost per month", MoneyUtil::Format(monthly, base), tk.expense, w, h,
+                "all active subscriptions together");
     ImGui::SameLine();
-    Ui::KpiCard("##subAnnual", "Annual projected fixed expenses", MoneyUtil::Format(monthly * 12, base), tk.warning, w, h);
+    Ui::KpiCard("##subAnnual", "Cost per year", MoneyUtil::Format(monthly * 12, base), tk.warning, w, h);
     if (unconvertible > 0) {
-        ImGui::TextColored(tk.warning, "%d subscription(s) use a currency without an exchange rate and are not included.",
+        ImGui::TextColored(tk.warning, "%d subscription(s) are in a currency with no exchange rate and are not included.",
                            unconvertible);
     }
 }
@@ -183,25 +179,26 @@ void SubscriptionsTab::RenderDuePayments(AppContext& ctx) {
     ImVec4 bg = tk.danger;
     bg.w = 0.10f;
     ImGui::PushStyleColor(ImGuiCol_ChildBg, bg);
-    float rowH = ImGui::GetFrameHeightWithSpacing();
-    float h = rowH * (static_cast<float>(due.size()) + 1.4f) + ImGui::GetStyle().WindowPadding.y * 2;
+    float h = ImGui::GetTextLineHeightWithSpacing() + ImGui::GetFrameHeightWithSpacing() * static_cast<float>(due.size()) +
+              ImGui::GetStyle().WindowPadding.y * 2 - ImGui::GetStyle().ItemSpacing.y;
     ImGui::BeginChild("##duePayments", ImVec2(0, std::min(h, ImGui::GetFontSize() * 12)), ImGuiChildFlags_Borders);
-    ImGui::TextColored(tk.danger, "Payments to record (automatic recording is off for these)");
+    ImGui::TextColored(tk.danger, "Payments to record");
+    ImGui::SameLine();
+    Ui::MutedText("(you chose to record these yourself)");
     for (auto& d : due) {
         const RecurringRule& r = *d.rule;
         const Date& oldest = d.dates.front();
         long long late = Utils::DaysBetween(oldest, ctx.today);
         ImGui::PushID(r.GetID());
         ImGui::AlignTextToFramePadding();
-        ImGui::Text("%s - %s due %s %s", r.GetDescription().c_str(),
-                    MoneyUtil::Format(r.GetAmount(), r.GetCurrency()).c_str(), oldest.ToString().c_str(),
-                    r.TimeString().c_str());
+        ImGui::Text("%s  %s  due %s", r.GetDescription().c_str(),
+                    MoneyUtil::Format(r.GetAmount(), r.GetCurrency()).c_str(), oldest.ToString().c_str());
         ImGui::SameLine();
-        if (late > 0) ImGui::TextColored(tk.danger, "(overdue %d day%s)", static_cast<int>(late), late == 1 ? "" : "s");
+        if (late > 0) ImGui::TextColored(tk.danger, "(%d day%s late)", static_cast<int>(late), late == 1 ? "" : "s");
         else ImGui::TextColored(tk.warning, "(due today)");
         if (d.dates.size() > 1) {
             ImGui::SameLine();
-            Ui::MutedText("+%d more", static_cast<int>(d.dates.size()) - 1);
+            Ui::MutedText("and %d more", static_cast<int>(d.dates.size()) - 1);
         }
         ImGui::SameLine();
         ImGui::BeginDisabled(ctx.readOnly);
@@ -259,8 +256,8 @@ void SubscriptionsTab::RenderRenewalCountdown(AppContext& ctx) {
     ImVec4 bg = tk.warning;
     bg.w = 0.12f;
     ImGui::PushStyleColor(ImGuiCol_ChildBg, bg);
-    float h = ImGui::GetTextLineHeightWithSpacing() * (static_cast<float>(soon.size()) + 1.4f) +
-              ImGui::GetStyle().WindowPadding.y * 2;
+    float h = ImGui::GetTextLineHeightWithSpacing() * (static_cast<float>(soon.size()) + 1.0f) +
+              ImGui::GetStyle().WindowPadding.y * 2 - ImGui::GetStyle().ItemSpacing.y;
     ImGui::BeginChild("##upcoming", ImVec2(0, std::min(h, ImGui::GetFontSize() * 11)), ImGuiChildFlags_Borders);
     ImGui::TextColored(tk.warning, "Renewing within 7 days");
     for (auto& s : soon) {
@@ -270,9 +267,8 @@ void SubscriptionsTab::RenderRenewalCountdown(AppContext& ctx) {
         ImGui::SameLine();
         ImGui::TextColored(s.days <= 1 ? tk.danger : tk.warning, "- %s", Countdown(s.days, r).c_str());
         ImGui::SameLine();
-        Ui::MutedText("(%s at %s, %s, %s)", s.date.ToString().c_str(), r.TimeString().c_str(),
-                      MoneyUtil::Format(r.GetAmount(), r.GetCurrency()).c_str(),
-                      r.IsAutoRecord() ? "recorded automatically" : "you record it");
+        Ui::MutedText("%s  ·  %s  ·  %s", s.date.ToString().c_str(), MoneyUtil::Format(r.GetAmount(), r.GetCurrency()).c_str(),
+                      r.IsAutoRecord() ? "added automatically" : "you record it");
     }
     ImGui::EndChild();
     ImGui::PopStyleColor();
@@ -290,17 +286,14 @@ void SubscriptionsTab::RenderRulesTable(AppContext& ctx) {
 
     ImGuiTableFlags flags = ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersOuter | ImGuiTableFlags_BordersInnerV |
                             ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingFixedFit;
-    if (!ImGui::BeginTable("##Rules", 10, flags, ImVec2(0, ImGui::GetContentRegionAvail().y))) return;
-    ImGui::TableSetupColumn("Status");
+    if (!ImGui::BeginTable("##Rules", 7, flags, ImVec2(0, ImGui::GetContentRegionAvail().y))) return;
     ImGui::TableSetupColumn("Service", ImGuiTableColumnFlags_WidthStretch);
     ImGui::TableSetupColumn("Amount");
-    ImGui::TableSetupColumn("Renews");
-    ImGui::TableSetupColumn("Time");
-    ImGui::TableSetupColumn("Next renewal");
-    ImGui::TableSetupColumn("Countdown");
-    ImGui::TableSetupColumn("Recording");
+    ImGui::TableSetupColumn("Every");
+    ImGui::TableSetupColumn("Next payment");
+    ImGui::TableSetupColumn("Recorded");
     ImGui::TableSetupColumn("Category");
-    ImGui::TableSetupColumn("Actions");
+    ImGui::TableSetupColumn("");
     ImGui::TableSetupScrollFreeze(0, 1);
     ImGui::TableHeadersRow();
 
@@ -309,49 +302,52 @@ void SubscriptionsTab::RenderRulesTable(AppContext& ctx) {
         ImGui::PushID(r.GetID());
         Date next;
         bool hasNext = r.NextRenewal(ctx.today, nowMin, next);
+        const int id = r.GetID();
 
+        // Name cell spans the row: double-click edits.
         ImGui::TableSetColumnIndex(0);
-        if (!hasNext) Ui::Badge("Ended", tk.muted);
-        else if (r.IsActive()) Ui::Badge("Active", tk.success);
-        else Ui::Badge("Paused", tk.warning);
+        ImGui::Selectable(r.GetDescription().c_str(), false,
+                          ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap |
+                              ImGuiSelectableFlags_AllowDoubleClick);
+        if (!r.GetNote().empty() && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", r.GetNote().c_str());
+        if (!ctx.readOnly && ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+            editForm.LoadFrom(r);
+            editRuleId = id;
+            openEditModal = true;
+        }
+        if (!hasNext) {
+            ImGui::SameLine();
+            Ui::Badge("Ended", tk.muted);
+        } else if (!r.IsActive()) {
+            ImGui::SameLine();
+            Ui::Badge("Paused", tk.warning);
+        }
 
         ImGui::TableSetColumnIndex(1);
-        ImGui::TextUnformatted(r.GetDescription().c_str());
-        if (!r.GetNote().empty() && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", r.GetNote().c_str());
-
-        ImGui::TableSetColumnIndex(2);
         ImGui::TextUnformatted(MoneyUtil::Format(r.GetAmount(), r.GetCurrency()).c_str());
-
-        ImGui::TableSetColumnIndex(3);
+        ImGui::TableSetColumnIndex(2);
         ImGui::TextUnformatted(r.CycleLabel().c_str());
 
-        ImGui::TableSetColumnIndex(4);
-        ImGui::TextUnformatted(r.TimeString().c_str());
-
-        ImGui::TableSetColumnIndex(5);
-        if (hasNext) ImGui::TextUnformatted(next.ToString().c_str());
-        else ImGui::TextDisabled("-");
-
-        ImGui::TableSetColumnIndex(6);
+        ImGui::TableSetColumnIndex(3);
         if (hasNext && r.IsActive()) {
             long long days = Utils::DaysBetween(ctx.today, next);
-            if (days == 0) ImGui::TextColored(tk.danger, "Today %s", r.TimeString().c_str());
-            else if (days <= 7) ImGui::TextColored(days <= 1 ? tk.danger : tk.warning, "%d day%s left", static_cast<int>(days), days == 1 ? "" : "s");
+            ImGui::Text("%s %s", next.ToString().c_str(), r.TimeString().c_str());
+            ImGui::SameLine();
+            if (days == 0) ImGui::TextColored(tk.danger, "today");
+            else if (days <= 7) ImGui::TextColored(days <= 1 ? tk.danger : tk.warning, "in %d day%s", static_cast<int>(days), days == 1 ? "" : "s");
             else Ui::MutedText("in %d days", static_cast<int>(days));
         } else {
             ImGui::TextDisabled("-");
         }
 
-        ImGui::TableSetColumnIndex(7);
-        if (r.IsAutoRecord()) ImGui::TextColored(tk.success, "Automatic");
-        else Ui::MutedText("Manual");
-
-        ImGui::TableSetColumnIndex(8);
+        ImGui::TableSetColumnIndex(4);
+        if (r.IsAutoRecord()) ImGui::TextColored(tk.success, "Automatically");
+        else Ui::MutedText("By you");
+        ImGui::TableSetColumnIndex(5);
         ImGui::TextUnformatted(r.GetCategory().c_str());
 
-        ImGui::TableSetColumnIndex(9);
+        ImGui::TableSetColumnIndex(6);
         ImGui::BeginDisabled(ctx.readOnly);
-        int id = r.GetID();
         bool active = r.IsActive();
         if (ImGui::SmallButton(active ? "Pause" : "Resume")) {
             ctx.Defer([id, active](ExpenseTracker& t) { return t.SetRuleActive(id, !active); });
@@ -381,14 +377,14 @@ void SubscriptionsTab::RenderFormFields(AppContext& ctx, RuleForm& form, bool is
     const float w = u * 18;
 
     ImGui::SetNextItemWidth(w);
+    if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
     if (ImGui::InputTextWithHint("Service name", "e.g. Netflix, Airtel, Rent", &form.description) && ctx.categorizer &&
         (form.category.empty() || form.categoryAutoFilled)) {
         std::string s = ctx.categorizer->SuggestCategory(form.description);
         form.category = s;
         form.categoryAutoFilled = !s.empty();
     }
-    ImGui::SetNextItemWidth(w);
-    ImGui::InputDouble("Amount", &form.amount, 0.0, 0.0, "%.2f");
+    Ui::AmountInput("Amount", form.amount, w);
     Ui::CurrencyCombo("Currency", form.currency, tracker.GetCurrencyOptions(), u * 7);
     if (Ui::CategoryInput("Category", form.category, tracker.GetCategories(), w)) form.categoryAutoFilled = false;
 
@@ -409,22 +405,26 @@ void SubscriptionsTab::RenderFormFields(AppContext& ctx, RuleForm& form, bool is
     if (p.frequency == Frequency::Monthly) Ui::MutedText("Same date every month (the 31st becomes the last day in shorter months).");
     if (p.frequency == Frequency::Yearly) Ui::MutedText("Exactly one year apart, on the same date.");
 
-    Ui::DateInput(isEdit ? "First renewal date" : "Next / first renewal date", form.startDate);
-    Ui::TimeInput("Renewal time (24 h)", form.renewalMinutes);
-    ImGui::Checkbox("Has an end date", &form.hasEndDate);
-    if (form.hasEndDate) Ui::DateInput("End date", form.endDate);
+    Ui::DateInput(isEdit ? "First payment date" : "Next payment date", form.startDate);
 
-    ImGui::SeparatorText("Record payments automatically?");
+    ImGui::SeparatorText("Add each payment to Expenses automatically?");
     if (form.autoChoice < 0) ImGui::TextColored(tk.warning, "Please choose one:");
-    ImGui::RadioButton("Yes - add each renewal to the Expenses tab automatically", &form.autoChoice, 1);
-    ImGui::RadioButton("No - I will record payments myself (they are listed as due)", &form.autoChoice, 0);
-    Ui::MutedText("Either way you are reminded when 7 or fewer days remain before a renewal.");
+    ImGui::RadioButton("Yes, add each payment automatically", &form.autoChoice, 1);
+    ImGui::RadioButton("No, I'll record each payment myself", &form.autoChoice, 0);
+    Ui::MutedText("Either way, you're reminded 7 days before each payment.");
 
-    ImGui::Separator();
-    ImGui::Checkbox("Active", &form.active);
-    ImGui::SetNextItemWidth(w);
-    ImGui::InputTextWithHint("Note", "optional", &form.note);
-    if (isEdit) Ui::MutedText("Changes apply to renewals from now on; payments already recorded are unchanged.");
+    // Rarely needed settings. Open by default when one of them is already in use.
+    const bool customised = form.renewalMinutes != 9 * 60 || form.hasEndDate || !form.active || !form.note.empty();
+    if (ImGui::IsWindowAppearing()) ImGui::SetNextItemOpen(customised);
+    if (ImGui::CollapsingHeader("More options")) {
+        Ui::TimeInput("Time of day (24 h)", form.renewalMinutes);
+        ImGui::Checkbox("Stops on a date", &form.hasEndDate);
+        if (form.hasEndDate) Ui::DateInput("Last payment date", form.endDate);
+        ImGui::Checkbox("Active (untick to pause)", &form.active);
+        ImGui::SetNextItemWidth(w);
+        ImGui::InputTextWithHint("Note", "optional", &form.note);
+    }
+    if (isEdit) Ui::MutedText("Changes apply to payments from now on; payments already recorded stay as they are.");
     Ui::ErrorText(form.error);
 }
 

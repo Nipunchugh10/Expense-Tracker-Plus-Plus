@@ -81,9 +81,14 @@ add_library(tracker_core STATIC
     src/Settings.cpp
     src/RateSync.cpp
     src/SubscriptionDetector.cpp
+    src/Vault.cpp                   # encryption (Windows CNG), release 2.1
+    src/Accounts.cpp                # logins
+    src/SecureFile.cpp              # encrypted files
+    src/Migration.cpp               # moving unencrypted data into a login
+    src/Backup.cpp                  # encrypted personal backups
 )
 target_include_directories(tracker_core PUBLIC ${CMAKE_SOURCE_DIR}/include)
-target_link_libraries(tracker_core PUBLIC nlohmann_json shell32 ole32 uuid winhttp)
+target_link_libraries(tracker_core PUBLIC nlohmann_json shell32 ole32 uuid winhttp bcrypt)
 target_compile_options(tracker_core PRIVATE ${APP_WARNINGS})
 
 # ── Application ────────────────────────────────────────────────────
@@ -93,6 +98,7 @@ add_executable(${PROJECT_NAME} WIN32
     src/ThemeManager.cpp
     src/UiHelpers.cpp
     src/WelcomeScreen.cpp
+    src/AuthScreen.cpp              # login screens (release 2.1)
     src/Tabs/DashboardTab.cpp
     src/Tabs/ExpensesTab.cpp
     src/Tabs/SubscriptionsTab.cpp
@@ -111,6 +117,13 @@ if(MINGW)
     target_link_options(${PROJECT_NAME} PRIVATE -static)
 endif()
 
+# Development only: lets a screenshot build open a chosen tab at start (env ETP_SHOT_TAB=0..5).
+# Never enable this for a release build.
+option(ETP_SCREENSHOT_HOOK "Open the tab named by ETP_SHOT_TAB at start (UI screenshots)" OFF)
+if(ETP_SCREENSHOT_HOOK)
+    target_compile_definitions(${PROJECT_NAME} PRIVATE ETP_SCREENSHOT_HOOK)
+endif()
+
 # ── Tests (P0-F7): ctest --test-dir build ──────────────────────────
 enable_testing()
 add_executable(ExpenseTrackerPlusPlusTests
@@ -118,6 +131,10 @@ add_executable(ExpenseTrackerPlusPlusTests
     tests/test_core.cpp
     tests/test_io.cpp
     tests/test_features.cpp
+    tests/test_vault.cpp
+    tests/test_accounts.cpp
+    tests/test_securefile.cpp
+    tests/test_backup.cpp
 )
 target_include_directories(ExpenseTrackerPlusPlusTests PRIVATE ${CMAKE_SOURCE_DIR}/tests)
 target_compile_definitions(ExpenseTrackerPlusPlusTests PRIVATE FIXTURE_DIR="${CMAKE_SOURCE_DIR}/tests/fixtures")

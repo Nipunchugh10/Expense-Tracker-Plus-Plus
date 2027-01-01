@@ -32,6 +32,10 @@ namespace MoneyUtil {
     // ParseAmount with DecimalMark::Dot.
     bool ParseDecimal(const std::string& text, Money& out);
 
+    // An amount typed by the user: "12.50", "12,50", "1,234.56", "1.234,56" or "1 234,56".
+    // Read with a decimal point first, then with a decimal comma when that is the only reading.
+    bool ParseTypedAmount(const std::string& text, Money& out);
+
     // Guesses the decimal mark used by a column of amounts ("1.234,56" and "12,5" mean Comma;
     // "1,234.56" and "12.5" mean Dot). Returns `fallback` when the samples do not tell.
     DecimalMark DetectDecimalMark(const std::vector<std::string>& samples, DecimalMark fallback);

@@ -25,7 +25,7 @@ bool ValidateMoney(Money m, std::string& error) {
 
 bool ValidateAmount(double major, Money& out, std::string& error) {
     if (!std::isfinite(major)) {
-        error = "Amount must be a finite number.";
+        error = "Please type a valid amount, for example 1250.50";
         return false;
     }
     if (major < 0.0) {

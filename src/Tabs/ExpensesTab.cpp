@@ -49,7 +49,6 @@ bool ExpenseForm::Build(Expense& out) {
 // ── Tab ───────────────────────────────────────────────────────────
 
 void ExpensesTab::Render(AppContext& ctx) {
-    const ExpenseTracker& tracker = *ctx.tracker;
     if (!filterInitialized) {
         filterFrom = {ctx.today.year, ctx.today.month, 1};
         filterTo = ctx.today;
@@ -58,20 +57,26 @@ void ExpensesTab::Render(AppContext& ctx) {
 
     ImGui::Spacing();
     ImGui::BeginDisabled(ctx.readOnly);
-    if (ImGui::Button("+ Add Transaction")) {
-        addForm.Reset(ctx.today, tracker.GetBaseCurrency());
-        openAdd = true;
-    }
+    if (ImGui::Button("+ Add transaction")) OpenAdd(ctx);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Ctrl+N from any tab");
     ImGui::EndDisabled();
     ImGui::SameLine();
-    Ui::MutedText("Ctrl+Z / Ctrl+Y undo and redo transaction changes.");
+    Ui::MutedText("Double-click a row to edit it, right-click for more.");
 
     ImGui::Spacing();
     RenderFilterBar(ctx);
     ImGui::Separator();
     ImGui::Spacing();
     RenderTable(ctx);
+}
 
+void ExpensesTab::OpenAdd(AppContext& ctx) {
+    if (ctx.readOnly || !ctx.tracker) return;
+    addForm.Reset(ctx.today, ctx.tracker->GetBaseCurrency());
+    openAdd = true;
+}
+
+void ExpensesTab::RenderPopups(AppContext& ctx) {
     RenderAddPopup(ctx);
     RenderEditPopup(ctx);
     RenderDeleteConfirm(ctx);
@@ -82,7 +87,7 @@ void ExpensesTab::RenderFilterBar(AppContext& ctx) {
     const float u = ImGui::GetFontSize();
 
     ImGui::SetNextItemWidth(u * 14);
-    ImGui::InputTextWithHint("##Search", "Search description or category", &filter.searchText);
+    ImGui::InputTextWithHint("##Search", "Search", &filter.searchText);
 
     ImGui::SameLine();
     const char* typeNames[] = {"All types", "Expenses", "Income", "Transfers", "Subscriptions", "Savings"};
@@ -101,33 +106,57 @@ void ExpensesTab::RenderFilterBar(AppContext& ctx) {
     }
 
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(u * 7);
-    if (ImGui::BeginCombo("##FilterCur", filter.currency.empty() ? "All currencies" : filter.currency.c_str())) {
-        if (ImGui::Selectable("All currencies", filter.currency.empty())) filter.currency.clear();
-        for (auto& cur : tracker.GetCurrencyOptions()) {
-            if (ImGui::Selectable(cur.c_str(), filter.currency == cur)) filter.currency = cur;
-        }
-        ImGui::EndCombo();
+    const char* periodNames[] = {"All time", "This month", "Last month", "This year", "Last year", "Custom dates"};
+    int periodIdx = static_cast<int>(period);
+    ImGui::SetNextItemWidth(u * 8);
+    if (ImGui::Combo("##Period", &periodIdx, periodNames, IM_ARRAYSIZE(periodNames))) {
+        period = static_cast<PeriodPreset>(periodIdx);
+    }
+    if (period == PeriodPreset::Custom) {
+        ImGui::SameLine();
+        Ui::DateInput("##filterFrom", filterFrom);
+        ImGui::SameLine();
+        ImGui::TextUnformatted("to");
+        ImGui::SameLine();
+        Ui::DateInput("##filterTo", filterTo);
     }
 
-    ImGui::Checkbox("Date range", &useDateFilter);
-    if (useDateFilter) {
+    ImGui::SameLine();
+    const bool moreActive = !filter.currency.empty() || filterMin != 0.0 || filterMax != 0.0;
+    std::string moreLabel = std::string(showMoreFilters ? "Fewer filters" : "More filters") + (moreActive ? " (on)" : "");
+    if (ImGui::Button((moreLabel + "###more").c_str())) showMoreFilters = !showMoreFilters;
+
+    const bool anyActive = moreActive || !filter.searchText.empty() || filter.type >= 0 || !filter.category.empty() ||
+                           period != PeriodPreset::AllTime;
+    if (anyActive) {
         ImGui::SameLine();
-        Ui::DateInput("from##filterFrom", filterFrom);
-        ImGui::SameLine();
-        Ui::DateInput("to##filterTo", filterTo);
+        if (ImGui::Button("Clear filters")) {
+            filter.Reset();
+            period = PeriodPreset::AllTime;
+            filterMin = filterMax = 0.0;
+        }
     }
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(u * 6);
-    ImGui::InputDouble("Min##amt", &filterMin, 0, 0, "%.2f");
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(u * 6);
-    ImGui::InputDouble("Max (0 = none)##amt", &filterMax, 0, 0, "%.2f");
-    ImGui::SameLine();
-    if (ImGui::Button("Reset filters")) {
-        filter.Reset();
-        useDateFilter = false;
-        filterMin = filterMax = 0.0;
+
+    if (showMoreFilters) {
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("Currency");
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(u * 7);
+        if (ImGui::BeginCombo("##FilterCur", filter.currency.empty() ? "All" : filter.currency.c_str())) {
+            if (ImGui::Selectable("All", filter.currency.empty())) filter.currency.clear();
+            for (auto& cur : tracker.GetCurrencyOptions()) {
+                if (ImGui::Selectable(cur.c_str(), filter.currency == cur)) filter.currency = cur;
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::SameLine(0, u * 1.5f);
+        ImGui::TextUnformatted("Amount between");
+        ImGui::SameLine();
+        Ui::AmountInput("##amtMin", filterMin, u * 6, "any");
+        ImGui::SameLine();
+        ImGui::TextUnformatted("and");
+        ImGui::SameLine();
+        Ui::AmountInput("##amtMax", filterMax, u * 6, "any");
     }
 }
 
@@ -136,9 +165,11 @@ void ExpensesTab::RenderTable(AppContext& ctx) {
     const ThemeTokens& tk = ThemeManager::Tokens();
 
     FilterCriteria f = filter;
-    if (useDateFilter) {
+    if (period == PeriodPreset::Custom) {
         f.dateFrom = filterFrom;
         f.dateTo = filterTo;
+    } else {
+        PresetRange(period, ctx.today, f.dateFrom, f.dateTo);
     }
     std::string ignore;
     Money minM = 0, maxM = MoneyUtil::kMaxAmount;
@@ -146,7 +177,7 @@ void ExpensesTab::RenderTable(AppContext& ctx) {
     if (filterMax > 0.0 && !Validation::ValidateAmount(filterMax, maxM, ignore)) maxM = MoneyUtil::kMaxAmount;
     f.amountMin = minM;
     f.amountMax = maxM;
-    if (f.Normalize()) Ui::MutedText("Note: the 'from' value was after the 'to' value, so the range was swapped.");
+    if (f.Normalize()) Ui::MutedText("The first value was larger than the second, so they were swapped.");
 
     // Filtering and footer totals are recomputed only when the data or the
     // filter changes, not every frame (large ledgers stay responsive).
@@ -173,15 +204,14 @@ void ExpensesTab::RenderTable(AppContext& ctx) {
     float tableHeight = ImGui::GetContentRegionAvail().y - ImGui::GetFrameHeightWithSpacing() * 1.3f;
     if (tableHeight < 100.0f) tableHeight = 100.0f;
 
-    if (ImGui::BeginTable("##ExpenseTable", 8, flags, ImVec2(0, tableHeight))) {
-        ImGui::TableSetupColumn("ID", 0, 0, 0);
+    if (ImGui::BeginTable("##ExpenseTable", 6, flags, ImVec2(0, tableHeight))) {
+        // User IDs are the sort keys used by SortRows (1 date, 2 type, 3 description, 4 amount, 6 category).
         ImGui::TableSetupColumn("Date", ImGuiTableColumnFlags_DefaultSort | ImGuiTableColumnFlags_PreferSortDescending, 0, 1);
         ImGui::TableSetupColumn("Type", 0, 0, 2);
         ImGui::TableSetupColumn("Description", ImGuiTableColumnFlags_WidthStretch, 0, 3);
-        ImGui::TableSetupColumn("Amount", 0, 0, 4);
-        ImGui::TableSetupColumn("Currency", 0, 0, 5);
+        ImGui::TableSetupColumn("Amount", ImGuiTableColumnFlags_PreferSortDescending, 0, 4);
         ImGui::TableSetupColumn("Category", 0, 0, 6);
-        ImGui::TableSetupColumn("Actions", ImGuiTableColumnFlags_NoSort, 0, 7);
+        ImGui::TableSetupColumn("", ImGuiTableColumnFlags_NoSort, 0, 7);
         ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableHeadersRow();
 
@@ -206,11 +236,40 @@ void ExpensesTab::RenderTable(AppContext& ctx) {
                 ImGui::TableNextRow();
                 ImGui::PushID(e->GetID());
 
+                // The date cell is a row-wide selectable: double-click edits, right-click shows a menu.
                 ImGui::TableSetColumnIndex(0);
-                Ui::MutedText("%d", e->GetID());
+                const std::string dateText = e->GetDate().ToString();
+                ImGui::Selectable(dateText.c_str(), false,
+                                  ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap |
+                                      ImGuiSelectableFlags_AllowDoubleClick);
+                if (!ctx.readOnly && ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                    editForm.LoadFrom(*e);
+                    editID = e->GetID();
+                    openEdit = true;
+                }
+                if (ImGui::BeginPopupContextItem("##rowMenu")) {
+                    ImGui::BeginDisabled(ctx.readOnly);
+                    if (ImGui::MenuItem("Edit")) {
+                        editForm.LoadFrom(*e);
+                        editID = e->GetID();
+                        openEdit = true;
+                    }
+                    if (ImGui::MenuItem("Duplicate (dated today)")) {
+                        addForm.LoadFrom(*e);
+                        addForm.date = ctx.today;
+                        addForm.recurringRuleId = 0;
+                        openAdd = true;
+                    }
+                    ImGui::Separator();
+                    if (ImGui::MenuItem("Delete...")) {
+                        deleteID = e->GetID();
+                        deleteLabel = e->GetDescription() + " (" + MoneyUtil::Format(e->GetAmount(), e->GetCurrency()) + ")";
+                        openDelete = true;
+                    }
+                    ImGui::EndDisabled();
+                    ImGui::EndPopup();
+                }
                 ImGui::TableSetColumnIndex(1);
-                ImGui::TextUnformatted(e->GetDate().ToString().c_str());
-                ImGui::TableSetColumnIndex(2);
                 const ImVec4& typeColor = e->IsIncome() ? tk.income : e->IsTransfer() ? tk.transfer
                                         : e->IsSubscription() ? tk.accent : e->IsSavings() ? tk.savings : tk.muted;
                 if (e->IsIncome()) Ui::Badge("INCOME", typeColor);
@@ -218,22 +277,25 @@ void ExpensesTab::RenderTable(AppContext& ctx) {
                 else if (e->IsSubscription()) Ui::Badge("SUBSCRIPTION", typeColor);
                 else if (e->IsSavings()) Ui::Badge("SAVINGS", typeColor);
                 else ImGui::TextColored(typeColor, "Expense");
-                ImGui::TableSetColumnIndex(3);
+                ImGui::TableSetColumnIndex(2);
                 ImGui::TextUnformatted(e->GetDescription().c_str());
                 if (e->GetRecurringRuleId() != 0) {
                     ImGui::SameLine();
                     Ui::MutedText("(recurring)");
                 }
+                ImGui::TableSetColumnIndex(3);
+                {
+                    // Right-aligned so amounts line up.
+                    std::string amount = (e->IsIncome() ? "+" : (e->IsSpending() || e->IsSavings()) ? "-" : "") +
+                                         MoneyUtil::Format(e->GetAmount(), e->GetCurrency());
+                    float pad = ImGui::GetColumnWidth() - ImGui::CalcTextSize(amount.c_str()).x;
+                    if (pad > 0) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + pad);
+                    const ImVec4& c = e->IsIncome() ? tk.income : (e->IsSpending() || e->IsSavings()) ? tk.expense : tk.transfer;
+                    ImGui::TextColored(c, "%s", amount.c_str());
+                }
                 ImGui::TableSetColumnIndex(4);
-                std::string amount = MoneyUtil::Format(e->GetAmount(), e->GetCurrency());
-                if (e->IsIncome()) ImGui::TextColored(tk.income, "+%s", amount.c_str());
-                else if (e->IsSpending() || e->IsSavings()) ImGui::TextColored(tk.expense, "-%s", amount.c_str());
-                else ImGui::TextColored(tk.transfer, "%s", amount.c_str());
-                ImGui::TableSetColumnIndex(5);
-                ImGui::TextUnformatted(e->GetCurrency().c_str());
-                ImGui::TableSetColumnIndex(6);
                 ImGui::TextUnformatted(e->GetCategory().c_str());
-                ImGui::TableSetColumnIndex(7);
+                ImGui::TableSetColumnIndex(5);
                 ImGui::BeginDisabled(ctx.readOnly);
                 if (ImGui::SmallButton("Edit")) {
                     editForm.LoadFrom(*e);
@@ -257,21 +319,21 @@ void ExpensesTab::RenderTable(AppContext& ctx) {
     const Money spent = footerSpent, earned = footerEarned;
     const int excluded = footerExcluded;
     const std::string& base = tracker.GetBaseCurrency();
-    ImGui::Text("%d transaction(s) shown", static_cast<int>(rows.size()));
+    ImGui::Text("%d shown", static_cast<int>(rows.size()));
     ImGui::SameLine();
-    ImGui::TextColored(tk.expense, "  Expenses %s", MoneyUtil::Format(spent, base).c_str());
+    ImGui::TextColored(tk.expense, "  Spent %s", MoneyUtil::Format(spent, base).c_str());
     ImGui::SameLine();
-    ImGui::TextColored(tk.income, "  Income %s", MoneyUtil::Format(earned, base).c_str());
+    ImGui::TextColored(tk.income, "  Received %s", MoneyUtil::Format(earned, base).c_str());
     {
         // Always this calendar month's savings, whatever the filter shows.
         Money monthSaved = tracker.GetTotal(ctx.today.year, ctx.today.month, TransactionType::Savings).amount;
         ImGui::SameLine();
-        ImGui::TextColored(tk.savings, "  %s savings %s", Ui::kMonthNames[ctx.today.month - 1],
+        ImGui::TextColored(tk.savings, "  Saved in %s %s", Ui::kMonthNames[ctx.today.month - 1],
                            MoneyUtil::Format(monthSaved, base).c_str());
     }
     if (excluded > 0) {
         ImGui::SameLine();
-        ImGui::TextColored(tk.warning, "  (%d without an exchange rate not counted)", excluded);
+        ImGui::TextColored(tk.warning, "  (%d in a currency with no exchange rate are not counted)", excluded);
     }
 }
 
@@ -338,6 +400,8 @@ void ExpensesTab::RenderFormFields(AppContext& ctx, ExpenseForm& form, bool isEd
     if (isEdit && form.recurringRuleId != 0) Ui::MutedText("Generated by a subscription; edits apply to this occurrence only.");
 
     ImGui::SetNextItemWidth(w);
+    if (ImGui::IsWindowAppearing() || focusDescription) ImGui::SetKeyboardFocusHere();
+    focusDescription = false;
     if (ImGui::InputTextWithHint("Description", "e.g. Uber to airport", &form.description)) {
         if ((form.category.empty() || form.categoryAutoFilled) && ctx.categorizer) {
             std::string kw;
@@ -355,8 +419,7 @@ void ExpensesTab::RenderFormFields(AppContext& ctx, ExpenseForm& form, bool isEd
         if (!form.remember) form.rememberKeyword = AutoCategorizer::SuggestKeyword(form.description);
     }
 
-    ImGui::SetNextItemWidth(w);
-    ImGui::InputDouble("Amount", &form.amount, 0.0, 0.0, "%.2f");
+    Ui::AmountInput("Amount", form.amount, w);
 
     Ui::DateInput("Date", form.date);
 
@@ -370,12 +433,16 @@ void ExpensesTab::RenderFormFields(AppContext& ctx, ExpenseForm& form, bool isEd
 
     Ui::CurrencyCombo("Currency", form.currency, tracker.GetCurrencyOptions(), u * 7);
 
-    ImGui::Checkbox("Remember", &form.remember);
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(u * 9);
-    ImGui::InputTextWithHint("##kw", "keyword", &form.rememberKeyword);
-    ImGui::SameLine();
-    Ui::MutedText("is always %s", form.category.empty() ? Validation::kFallbackCategory : form.category.c_str());
+    // Offer to remember a category only when the user picked it (not when it was suggested).
+    const bool canRemember = !form.category.empty() && !form.categoryAutoFilled && !form.description.empty();
+    if (!canRemember) form.remember = false;
+    if (canRemember) {
+        ImGui::AlignTextToFramePadding();
+        ImGui::Checkbox("Next time, use this category for descriptions containing", &form.remember);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(u * 8);
+        ImGui::InputTextWithHint("##kw", "word", &form.rememberKeyword);
+    }
 
     Ui::ErrorText(form.error);
 }
@@ -397,15 +464,32 @@ void ExpensesTab::RenderAddPopup(AppContext& ctx) {
     }
     ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
     if (ImGui::BeginPopupModal("Add Transaction", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        if (ImGui::IsWindowAppearing()) lastAdded.clear();
         RenderFormFields(ctx, addForm, false);
+        if (!lastAdded.empty()) Ui::MutedText("Added: %s", lastAdded.c_str());
         ImGui::Separator();
         const float bw = ImGui::GetFontSize() * 7;
-        if (ImGui::Button("Add", ImVec2(bw, 0)) || Ui::SubmitShortcutPressed()) {
+        bool addAndClose = ImGui::Button("Add", ImVec2(bw, 0)) || Ui::SubmitShortcutPressed();
+        ImGui::SameLine();
+        bool addAndNext = ImGui::Button("Add & next", ImVec2(bw, 0));
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Adds this one and keeps the window open for the next");
+        if (addAndClose || addAndNext) {
             Expense e;
             if (addForm.Build(e)) {
                 ApplyRememberRule(ctx, addForm);
                 ctx.DeferCommand([e](ExpenseTracker& t) { return std::make_unique<AddExpenseCommand>(t, e); });
-                ImGui::CloseCurrentPopup();
+                if (addAndNext) {
+                    // Keep type, date and currency; start the next entry with an empty description and amount.
+                    lastAdded = e.GetDescription() + " (" + MoneyUtil::Format(e.GetAmount(), e.GetCurrency()) + ")";
+                    ExpenseForm next;
+                    next.type = addForm.type;
+                    next.date = addForm.date;
+                    next.currency = addForm.currency;
+                    addForm = next;
+                    focusDescription = true;
+                } else {
+                    ImGui::CloseCurrentPopup();
+                }
             }
         }
         ImGui::SameLine();
@@ -423,8 +507,6 @@ void ExpensesTab::RenderEditPopup(AppContext& ctx) {
     }
     ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
     if (ImGui::BeginPopupModal("Edit Transaction", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-        ImGui::Text("Editing transaction #%d", editID);
-        ImGui::Separator();
         RenderFormFields(ctx, editForm, true);
         ImGui::Separator();
         const float bw = ImGui::GetFontSize() * 7;
@@ -452,7 +534,7 @@ void ExpensesTab::RenderDeleteConfirm(AppContext& ctx) {
     }
     ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
     if (ImGui::BeginPopupModal("Delete Transaction?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-        ImGui::Text("Delete transaction #%d?", deleteID);
+        ImGui::TextUnformatted("Delete this transaction?");
         ImGui::TextWrapped("%s", deleteLabel.c_str());
         Ui::MutedText("You can undo this with Ctrl+Z.");
         ImGui::Spacing();

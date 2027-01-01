@@ -141,6 +141,8 @@ __pycache__/
 Session_StateA.md
 Session_StateB.md
 qa_plan.md
+Project_Knowledge_Timeline.md
+Claude_Session_Knowledge.md
 
 # Store / signing artifacts: never commit packages, keys or certificates
 *.msix

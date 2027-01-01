@@ -1,21 +1,31 @@
 # Privacy Policy: Expense Tracker Plus Plus
 
-*Effective 4 October 2026. Publisher: Nipun Chugh ([GitHub: Nipunchugh10](https://github.com/Nipunchugh10)).*
+*Effective 1 December 2026 (version 2.1). Previous version: 4 October 2026. Publisher: Nipun Chugh ([GitHub: Nipunchugh10](https://github.com/Nipunchugh10)).*
 
-Expense Tracker Plus Plus is a personal-finance app that works on your own computer. **I do not collect, receive, sell or share your data.** There are no accounts, no advertising and no analytics or tracking in the app.
+Expense Tracker Plus Plus is a personal-finance app that works on your own computer. **I do not collect, receive, sell or share your data.** There are no online accounts, no advertising and no analytics or tracking in the app. The logins added in version 2.1 exist only on your computer.
 
 ## What the app stores, and where
 
-Everything you enter (transactions, subscriptions, budgets, goals, exchange rates, category rules and settings) is stored **only on your device**:
+Everything you enter (transactions, subscriptions, budgets, goals, exchange rates and category rules) is stored **only on your device**, encrypted with your login (see below):
 
 - Version downloaded from GitHub: in `%APPDATA%\ExpenseTrackerPlusPlus` (or the folder named by the `EXPENSE_TRACKER_DATA_DIR` environment variable).
-- Version installed from the Microsoft Store: in `Documents\Expense Tracker Plus Plus`. On its first run it copies any data the downloaded version already has, and leaves the original where it is.
+- Version installed from the Microsoft Store: in `Documents\Expense Tracker Plus Plus`.
+
+Each login has its own subfolder, `accounts\<random id>\`. Only the theme and the "sync rates on launch" choice are kept outside the logins, in `settings.json`.
 
 **File > Open data folder** opens the folder in use. If Windows backs up your Documents folder to OneDrive (a Windows setting you control), the Store version's data file is included in that backup like any other document; the app itself never uploads anything.
 
-The app never asks for bank, card, login, PIN or tax details. You type your own amounts and descriptions, and nothing is connected to a bank.
+The app never asks for bank, card, PIN or tax details. You type your own amounts and descriptions, and nothing is connected to a bank.
 
-The data files are ordinary files protected by your Windows account's permissions; the app does not encrypt them. For stronger protection, use Windows disk encryption (BitLocker or Device Encryption).
+## Logins and encryption (version 2.1)
+
+- You create a **Login ID and password** in the app. Several people can use one computer, each with their own login and separate data.
+- Your data is **encrypted with AES-256** using Windows' built-in cryptography. The key that opens it is made from your password (PBKDF2-SHA256, 600,000 rounds). Without your password the files cannot be read, even if someone copies them.
+- **Your password is never stored**, not even in scrambled form. The app checks it by trying to unlock your data.
+- When you create a login, the app shows a **recovery key** once. It opens your data if you forget your password. Keep it somewhere other than your computer.
+- **If you lose both your password and your recovery key, your data cannot be recovered by anyone, including the publisher.** There is no reset by email, because nothing is ever sent to a server.
+- Closing the app or choosing **Lock** removes your data and keys from memory; the app always asks for your password again.
+- When you update from version 2.0 or earlier, the app moves your existing data into the login you create, encrypts it, checks the encrypted copy, and then deletes the old unencrypted files. Backups or CSV files you exported earlier are not touched; delete them yourself if you no longer need them.
 
 ## What leaves your device
 
@@ -27,7 +37,10 @@ The app makes **one kind of network request**: when it starts (and when you choo
 
 ## Backups and exports
 
-CSV, JSON, report and full-backup files are created only when you choose to export, and are saved where you choose. They are not encrypted. Keep them somewhere safe.
+Files are created only when you choose to export, are saved where you choose, and every export asks for your password first.
+
+- **Backups** (`.etppbackup`) and **family backups** (`.etppfamily`, all logins on the computer) are **encrypted**: each login's data opens only with that login's password or recovery key.
+- **CSV, JSON and report** files are **not encrypted**, so anyone who gets them can read them. The app warns you before saving one. Keep them somewhere safe and delete them when you no longer need them.
 
 ## Microsoft Store
 
@@ -35,7 +48,7 @@ If you install the app from the Microsoft Store, Microsoft may collect installat
 
 ## Deleting your data
 
-Uninstalling the app (Store version) or deleting the downloaded files does **not** delete your data, so you can reinstall without losing anything. To delete your data, delete the data folder listed above (**File > Open data folder** opens it). Use **File > Export Full Backup** first if you want to keep a copy.
+Uninstalling the app (Store version) or deleting the downloaded files does **not** delete your data, so you can reinstall without losing anything. To delete one person's data, log in and choose **File > Account > Delete This Login**. To delete everything, delete the data folder listed above (**File > Open data folder** opens it). Use **File > Export Backup** first if you want to keep a copy.
 
 ## Children
 

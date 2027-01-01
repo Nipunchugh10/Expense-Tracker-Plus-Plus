@@ -35,4 +35,8 @@ namespace Utils {
     Date AddMonths(const Date& d, long long months);
     Date AddYears(const Date& d, long long years);
     Date EndOfMonth(int year, int month);
+
+    // Moves a month picker by `delta` months (month 1-12), or by `delta` years when month is 0
+    // ("whole year"). The year stays within [minYear, maxYear]; at the edge it doesn't move.
+    void StepMonth(int& year, int& month, int delta, int minYear, int maxYear);
 }

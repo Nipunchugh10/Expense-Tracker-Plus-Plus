@@ -141,6 +141,10 @@ IoResult AutoCategorizer::Load(const std::filesystem::path& filepath) {
     std::string text;
     IoResult r = ReadWholeFile(filepath, text);
     if (!r.ok) return r;
+    return Deserialize(text);
+}
+
+IoResult AutoCategorizer::Deserialize(const std::string& text) {
     try {
         json j = json::parse(text);
         auto it = j.find("rules");
@@ -160,12 +164,16 @@ IoResult AutoCategorizer::Load(const std::filesystem::path& filepath) {
     }
 }
 
+std::string AutoCategorizer::Serialize() const {
+    json j;
+    j["version"] = 1;
+    j["rules"] = rules;
+    return j.dump(2, ' ', false, json::error_handler_t::replace);
+}
+
 IoResult AutoCategorizer::Save(const std::filesystem::path& filepath) const {
     try {
-        json j;
-        j["version"] = 1;
-        j["rules"] = rules;
-        return WriteFileAtomic(filepath, j.dump(2, ' ', false, json::error_handler_t::replace));
+        return WriteFileAtomic(filepath, Serialize());
     } catch (const std::exception& e) {
         return IoResult::Fail(std::string("Saving category rules failed: ") + e.what());
     }

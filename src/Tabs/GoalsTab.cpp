@@ -70,13 +70,18 @@ void GoalsTab::Render(AppContext& ctx) {
 
     ImGui::Spacing();
     ImGui::BeginDisabled(ctx.readOnly);
-    if (ImGui::Button("+ New Goal")) {
+    if (ImGui::Button("+ New goal")) {
         addForm.Reset(ctx.today, tracker.GetBaseCurrency());
+        // Each new goal gets the next colour, so cards are easy to tell apart without choosing one.
+        static const float kPalette[][3] = {{0.30f, 0.60f, 1.00f}, {0.30f, 0.75f, 0.55f}, {0.95f, 0.65f, 0.25f},
+                                            {0.75f, 0.45f, 0.95f}, {0.95f, 0.40f, 0.50f}, {0.25f, 0.75f, 0.85f}};
+        const size_t pick = tracker.GetGoals().size() % (sizeof(kPalette) / sizeof(kPalette[0]));
+        for (int c = 0; c < 3; c++) addForm.color[c] = kPalette[pick][c];
         openAdd = true;
     }
     ImGui::EndDisabled();
     ImGui::SameLine();
-    Ui::MutedText("Goal balances are allocations of your savings; deposits are not counted as expenses.");
+    Ui::MutedText("Money you put toward a goal is not counted as spending.");
     ImGui::Spacing();
 
     RenderSummary(ctx);
@@ -84,7 +89,7 @@ void GoalsTab::Render(AppContext& ctx) {
 
     const auto& goals = tracker.GetGoals();
     if (goals.empty()) {
-        ImGui::TextDisabled("No goals yet. Create an emergency fund, a travel fund or a savings target for a purchase.");
+        ImGui::TextDisabled("No goals yet. Start one for an emergency fund, a trip or something you want to buy.");
     } else {
         ImGui::BeginChild("##GoalGrid", ImVec2(0, 0), ImGuiChildFlags_None);
         const float gap = ImGui::GetStyle().ItemSpacing.x;
@@ -126,15 +131,15 @@ void GoalsTab::RenderSummary(AppContext& ctx) {
     const float w = (ImGui::GetContentRegionAvail().x - gap * 2) / 3.0f;
     const float h = ImGui::GetFontSize() * 4.6f;
     float progress = target > 0 ? static_cast<float>(static_cast<double>(saved) / static_cast<double>(target)) : 0.0f;
-    Ui::KpiCard("##goalSaved", "Total saved toward goals", MoneyUtil::Format(saved, base), tk.success, w, h, nullptr,
+    Ui::KpiCard("##goalSaved", "Saved for goals", MoneyUtil::Format(saved, base), tk.success, w, h, nullptr,
                 progress);
     ImGui::SameLine();
-    Ui::KpiCard("##goalTarget", "Total of all targets", MoneyUtil::Format(target, base), tk.accent, w, h);
+    Ui::KpiCard("##goalTarget", "All targets together", MoneyUtil::Format(target, base), tk.accent, w, h);
     ImGui::SameLine();
     std::string done = std::to_string(completed) + " of " + std::to_string(tracker.GetGoals().size());
-    Ui::KpiCard("##goalDone", "Goals completed", done, tk.text, w, h);
+    Ui::KpiCard("##goalDone", "Goals reached", done, tk.text, w, h);
     if (unconvertible > 0) {
-        ImGui::TextColored(tk.warning, "%d goal(s) use a currency without an exchange rate and are not in the totals.",
+        ImGui::TextColored(tk.warning, "%d goal(s) are in a currency with no exchange rate and are not in the totals.",
                            unconvertible);
     }
 }
@@ -171,25 +176,35 @@ void GoalsTab::RenderCard(AppContext& ctx, const Goal& g, float width, float hei
         Money perMonth = g.GetRequiredMonthlyDeposit(ctx.today);
         int months = g.MonthsRemaining(ctx.today);
         if (months <= 0) {
-            ImGui::TextColored(tk.danger, "Target date passed - %s still needed.",
+            ImGui::TextColored(tk.danger, "The target date has passed. %s still to go.",
                                MoneyUtil::Format(g.GetRemainingAmount(), g.currency).c_str());
         } else if (months == 1) {
-            ImGui::TextColored(tk.warning, "Deposit %s this month to hit the target by %s.",
+            ImGui::TextColored(tk.warning, "Put aside %s this month to reach it by %s.",
                                MoneyUtil::Format(perMonth, g.currency).c_str(), when.c_str());
         } else {
-            ImGui::TextWrapped("Deposit %s/mo to hit the target by %s.", MoneyUtil::Format(perMonth, g.currency).c_str(),
+            ImGui::TextWrapped("Put aside %s a month to reach it by %s.", MoneyUtil::Format(perMonth, g.currency).c_str(),
                                when.c_str());
         }
     }
-    Ui::MutedText("Target date %s", g.targetDate.ToString().c_str());
+    Ui::MutedText("Target date: %s", g.targetDate.ToString().c_str());
 
     ImGui::BeginDisabled(ctx.readOnly);
-    if (ImGui::SmallButton("Deposit / Withdraw")) {
+    if (ImGui::SmallButton("Add money")) {
         depositGoalId = g.id;
         depositAmount = 0.0;
         depositMode = 0;
         depositError.clear();
         openDeposit = true;
+    }
+    if (g.currentAmount > 0) {
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Take out")) {
+            depositGoalId = g.id;
+            depositAmount = 0.0;
+            depositMode = 1;
+            depositError.clear();
+            openDeposit = true;
+        }
     }
     ImGui::SameLine();
     if (ImGui::SmallButton("Edit")) {
@@ -223,11 +238,10 @@ void GoalsTab::RenderGoalModal(AppContext& ctx, bool isEdit) {
 
     const float u = ImGui::GetFontSize();
     ImGui::SetNextItemWidth(u * 18);
+    if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
     ImGui::InputTextWithHint("Title", "e.g. Emergency Fund", &form.title);
-    ImGui::SetNextItemWidth(u * 18);
-    ImGui::InputDouble("Target amount", &form.target, 0.0, 0.0, "%.2f");
-    ImGui::SetNextItemWidth(u * 18);
-    ImGui::InputDouble("Already saved", &form.current, 0.0, 0.0, "%.2f");
+    Ui::AmountInput("Target amount", form.target, u * 18);
+    Ui::AmountInput("Already saved", form.current, u * 18);
     Ui::DateInput("Target date", form.targetDate);
     Ui::CurrencyCombo("Currency", form.currency, ctx.tracker->GetCurrencyOptions(), u * 7);
     ImGui::ColorEdit3("Colour", form.color, ImGuiColorEditFlags_NoInputs);
@@ -252,12 +266,13 @@ void GoalsTab::RenderGoalModal(AppContext& ctx, bool isEdit) {
 }
 
 void GoalsTab::RenderDepositModal(AppContext& ctx) {
+    const char* title = depositMode == 1 ? "Take money out###goalMoney" : "Add money###goalMoney";
     if (openDeposit) {
-        ImGui::OpenPopup("Deposit / Withdraw");
+        ImGui::OpenPopup(title);
         openDeposit = false;
     }
     ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-    if (!ImGui::BeginPopupModal("Deposit / Withdraw", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+    if (!ImGui::BeginPopupModal(title, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
 
     const Goal* g = ctx.tracker->FindGoal(depositGoalId);
     if (!g) {
@@ -267,23 +282,20 @@ void GoalsTab::RenderDepositModal(AppContext& ctx) {
         return;
     }
     const float u = ImGui::GetFontSize();
-    ImGui::Text("%s - balance %s", g->title.c_str(), MoneyUtil::Format(g->currentAmount, g->currency).c_str());
-    ImGui::RadioButton("Deposit", &depositMode, 0);
-    ImGui::SameLine();
-    ImGui::RadioButton("Withdraw", &depositMode, 1);
-    ImGui::SetNextItemWidth(u * 12);
-    ImGui::InputDouble("Amount", &depositAmount, 0.0, 0.0, "%.2f");
+    ImGui::Text("%s: %s saved so far", g->title.c_str(), MoneyUtil::Format(g->currentAmount, g->currency).c_str());
+    if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+    Ui::AmountInput("Amount", depositAmount, u * 12);
     Ui::ErrorText(depositError);
     ImGui::Separator();
     const float bw = u * 7;
-    if (ImGui::Button("Apply", ImVec2(bw, 0)) || Ui::SubmitShortcutPressed()) {
+    if (ImGui::Button(depositMode == 1 ? "Take out" : "Add", ImVec2(bw, 0)) || Ui::SubmitShortcutPressed()) {
         Money amount;
         depositError.clear();
         if (!Validation::ValidateAmount(depositAmount, amount, depositError)) {
         } else if (amount == 0) {
             depositError = "Enter an amount greater than zero.";
         } else if (depositMode == 1 && amount > g->currentAmount) {
-            depositError = "You cannot withdraw more than the current balance.";
+            depositError = "You can't take out more than has been saved.";
         } else {
             int id = g->id;
             Money delta = depositMode == 1 ? -amount : amount;

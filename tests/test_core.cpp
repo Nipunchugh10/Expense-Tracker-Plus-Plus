@@ -155,3 +155,76 @@ TEST_CASE("Filter criteria normalize inverted ranges") {
     f.type = -1;
     CHECK(f.Matches(e));
 }
+
+TEST_CASE("The month picker steps across year ends and stops at the supported years") {
+    int y = 2026, m = 12;
+    Utils::StepMonth(y, m, +1, Validation::kMinYear, Validation::kMaxYear);
+    CHECK(y == 2027 && m == 1);
+    Utils::StepMonth(y, m, -1, Validation::kMinYear, Validation::kMaxYear);
+    CHECK(y == 2026 && m == 12);
+    Utils::StepMonth(y, m, -12, Validation::kMinYear, Validation::kMaxYear);
+    CHECK(y == 2025 && m == 12);
+    Utils::StepMonth(y, m, -25, Validation::kMinYear, Validation::kMaxYear);
+    CHECK(y == 2023 && m == 11);
+
+    // Month 0 = "whole year": the arrows move a year.
+    y = 2026; m = 0;
+    Utils::StepMonth(y, m, -1, Validation::kMinYear, Validation::kMaxYear);
+    CHECK(y == 2025 && m == 0);
+
+    // At the edges nothing moves (no year outside 1900..2100, no overflow).
+    y = Validation::kMinYear; m = 1;
+    Utils::StepMonth(y, m, -1, Validation::kMinYear, Validation::kMaxYear);
+    CHECK(y == Validation::kMinYear && m == 1);
+    y = Validation::kMaxYear; m = 12;
+    Utils::StepMonth(y, m, +1, Validation::kMinYear, Validation::kMaxYear);
+    CHECK(y == Validation::kMaxYear && m == 12);
+    y = Validation::kMaxYear; m = 0;
+    Utils::StepMonth(y, m, +1, Validation::kMinYear, Validation::kMaxYear);
+    CHECK(y == Validation::kMaxYear && m == 0);
+    y = 2026; m = 6;
+    Utils::StepMonth(y, m, 2147483647, Validation::kMinYear, Validation::kMaxYear);
+    CHECK(y == 2026 && m == 6);
+}
+
+TEST_CASE("Amounts typed in a form accept a decimal point or a decimal comma") {
+    Money m = 0;
+    CHECK(MoneyUtil::ParseTypedAmount("12.50", m) && m == MoneyUtil::FromMajor(12.50));
+    CHECK(MoneyUtil::ParseTypedAmount("12,50", m) && m == MoneyUtil::FromMajor(12.50));
+    CHECK(MoneyUtil::ParseTypedAmount("1,234.56", m) && m == MoneyUtil::FromMajor(1234.56));
+    CHECK(MoneyUtil::ParseTypedAmount("1.234,56", m) && m == MoneyUtil::FromMajor(1234.56));
+    CHECK(MoneyUtil::ParseTypedAmount("1 234,56", m) && m == MoneyUtil::FromMajor(1234.56));
+    CHECK(MoneyUtil::ParseTypedAmount("1,23,456", m) && m == MoneyUtil::FromMajor(123456));
+    CHECK(MoneyUtil::ParseTypedAmount("1250", m) && m == MoneyUtil::FromMajor(1250));
+    // "1,234" is read the English way (one thousand two hundred thirty-four).
+    CHECK(MoneyUtil::ParseTypedAmount("1,234", m) && m == MoneyUtil::FromMajor(1234));
+    // Not amounts: refused, never guessed.
+    CHECK(!MoneyUtil::ParseTypedAmount("", m));
+    CHECK(!MoneyUtil::ParseTypedAmount("12..5", m));
+    CHECK(!MoneyUtil::ParseTypedAmount("1.2.3,4", m));
+    CHECK(!MoneyUtil::ParseTypedAmount("abc", m));
+    CHECK(!MoneyUtil::ParseTypedAmount(",", m));
+    CHECK(!MoneyUtil::ParseTypedAmount("1,2,3", m));
+}
+
+TEST_CASE("Filter periods cover whole months and years, across year ends and leap years") {
+    Date from, to;
+    CHECK(PresetRange(PeriodPreset::ThisMonth, Date{2024, 2, 10}, from, to));
+    CHECK(from == (Date{2024, 2, 1}) && to == (Date{2024, 2, 29}));
+    CHECK(PresetRange(PeriodPreset::ThisMonth, Date{2025, 2, 10}, from, to));
+    CHECK(to == (Date{2025, 2, 28}));
+    CHECK(PresetRange(PeriodPreset::LastMonth, Date{2026, 1, 15}, from, to));
+    CHECK(from == (Date{2025, 12, 1}) && to == (Date{2025, 12, 31}));
+    CHECK(PresetRange(PeriodPreset::LastMonth, Date{2026, 3, 31}, from, to));
+    CHECK(from == (Date{2026, 2, 1}) && to == (Date{2026, 2, 28}));
+    CHECK(PresetRange(PeriodPreset::ThisYear, Date{2026, 11, 30}, from, to));
+    CHECK(from == (Date{2026, 1, 1}) && to == (Date{2026, 12, 31}));
+    CHECK(PresetRange(PeriodPreset::LastYear, Date{2026, 1, 1}, from, to));
+    CHECK(from == (Date{2025, 1, 1}) && to == (Date{2025, 12, 31}));
+    // All time and custom dates don't touch the range.
+    from = Date{2020, 5, 5};
+    to = Date{2020, 6, 6};
+    CHECK(!PresetRange(PeriodPreset::AllTime, Date{2026, 11, 30}, from, to));
+    CHECK(!PresetRange(PeriodPreset::Custom, Date{2026, 11, 30}, from, to));
+    CHECK(from == (Date{2020, 5, 5}) && to == (Date{2020, 6, 6}));
+}

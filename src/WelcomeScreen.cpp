@@ -359,6 +359,11 @@ bool CardButton(const char* id, int icon, const char* title, const char* body, f
     if (icon == 0) {   // plus / fresh start
         dl->AddLine(ImVec2(ic.x - ir * 0.45f, ic.y), ImVec2(ic.x + ir * 0.45f, ic.y), glyph, 3.0f);
         dl->AddLine(ImVec2(ic.x, ic.y - ir * 0.45f), ImVec2(ic.x, ic.y + ir * 0.45f), glyph, 3.0f);
+    } else if (icon == 2) {   // padlock / log in
+        dl->AddRectFilled(ImVec2(ic.x - ir * 0.5f, ic.y - ir * 0.1f), ImVec2(ic.x + ir * 0.5f, ic.y + ir * 0.55f), glyph, 3.0f);
+        dl->PathArcTo(ImVec2(ic.x, ic.y - ir * 0.1f), ir * 0.32f, 3.14159265f, 2.0f * 3.14159265f, 12);
+        dl->PathStroke(glyph, 0, 2.5f);
+        dl->AddLine(ImVec2(ic.x - ir * 0.32f, ic.y - ir * 0.1f), ImVec2(ic.x - ir * 0.32f, ic.y - ir * 0.12f), glyph, 2.5f);
     } else {           // box with an arrow coming in / restore
         dl->AddRect(ImVec2(ic.x - ir * 0.5f, ic.y - ir * 0.05f), ImVec2(ic.x + ir * 0.5f, ic.y + ir * 0.5f), glyph, 2.0f, 0, 2.5f);
         dl->AddLine(ImVec2(ic.x, ic.y - ir * 0.6f), ImVec2(ic.x, ic.y + ir * 0.2f), glyph, 2.5f);
@@ -377,6 +382,20 @@ bool CardButton(const char* id, int icon, const char* title, const char* body, f
 }
 
 } // namespace
+
+bool WelcomeScreen::Card(const char* id, int icon, const char* title, const char* body, float width) {
+    return CardButton(id, icon, title, body, width);
+}
+
+void WelcomeScreen::Render(const std::function<void(float, float)>& rightPane) {
+    ImVec2 avail = ImGui::GetContentRegionAvail();
+    float left = std::floor(avail.x * 0.5f);
+    RenderShowcase(left, avail.y);
+    ImGui::SameLine(0.0f, 0.0f);
+    ImGui::BeginChild("##WelcomeRight", ImVec2(avail.x - left, avail.y), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
+    if (rightPane) rightPane(avail.x - left, avail.y);
+    ImGui::EndChild();
+}
 
 WelcomeScreen::Action WelcomeScreen::Render(bool hasExistingData) {
     ImVec2 avail = ImGui::GetContentRegionAvail();
@@ -496,13 +515,13 @@ WelcomeScreen::Action WelcomeScreen::RenderChoices(float width, float height, bo
     const char* freshBody = hasExistingData
         ? "Start over with an empty ledger. Your current data is backed up first, so nothing is lost."
         : "Start with an empty ledger and add your first expense in seconds. You can import a CSV any time.";
-    if (CardButton("##fresh", 0, "New user, fresh start", freshBody, colW)) action = Action::FreshStart;
+    if (CardButton("##fresh", 0, hasExistingData ? "Start fresh" : "New user, fresh start", freshBody, colW)) action = Action::FreshStart;
     ImGui::Dummy(ImVec2(0, fs * 0.9f));
 
     ImGui::SetCursorPosX(x);
-    if (CardButton("##backup", 1, "I have a backup",
-                   "Moving from another computer? Pick your backup file and everything comes back exactly as it "
-                   "was: transactions, subscriptions, budgets, goals, exchange rates, category rules and your theme.",
+    if (CardButton("##backup", 1, "Restore a backup",
+                   "Bring back your data from a backup file: transactions, subscriptions, budgets, goals, exchange "
+                   "rates, category rules and your theme. Encrypted backups ask for their password.",
                    colW)) {
         action = Action::RestoreBackup;
     }
@@ -511,11 +530,11 @@ WelcomeScreen::Action WelcomeScreen::RenderChoices(float width, float height, bo
     ImGui::SetCursorPosX(x);
     ImGui::PushTextWrapPos(x + colW);
     ImGui::PushStyleColor(ImGuiCol_Text, tk.muted);
-    ImGui::TextWrapped("No backup yet? On your old computer choose File > Export Full Backup... and copy that single "
-                       "file here. A plain expenses.json or .bak file works too.");
+    ImGui::TextWrapped("Make a backup any time with File > Export Backup (encrypted). It opens only with your "
+                       "password or recovery key.");
     ImGui::Dummy(ImVec2(0, fs * 0.6f));
     ImGui::SetCursorPosX(x);
-    ImGui::TextWrapped("Your data stays on this computer.");
+    ImGui::TextWrapped("Your data stays on this computer, encrypted with your password.");
     ImGui::PopStyleColor();
     ImGui::PopTextWrapPos();
 

@@ -115,6 +115,10 @@ bool ParseDecimal(const std::string& text, Money& out) {
     return ParseAmount(text, DecimalMark::Dot, out);
 }
 
+bool ParseTypedAmount(const std::string& text, Money& out) {
+    return ParseAmount(text, DecimalMark::Dot, out) || ParseAmount(text, DecimalMark::Comma, out);
+}
+
 DecimalMark DetectDecimalMark(const std::vector<std::string>& samples, DecimalMark fallback) {
     int dot = 0, comma = 0;
     for (const auto& sample : samples) {

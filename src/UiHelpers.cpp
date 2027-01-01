@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <limits>
 #include <unordered_map>
 
 #ifdef _WIN32
@@ -43,18 +44,72 @@ bool YearInput(const char* label, int& year, float width) {
     return changed;
 }
 
-bool MonthCombo(const char* label, int& month, bool allowAll, float width) {
-    bool changed = false;
-    ImGui::SetNextItemWidth(width);
-    const char* preview = (month >= 1 && month <= 12) ? kMonthNames[month - 1] : "All months";
-    if (ImGui::BeginCombo(label, preview)) {
-        if (allowAll && ImGui::Selectable("All months", month == 0)) { month = 0; changed = true; }
-        for (int m = 1; m <= 12; m++) {
-            if (ImGui::Selectable(kMonthNames[m - 1], month == m)) { month = m; changed = true; }
-        }
-        ImGui::EndCombo();
+bool MonthPicker(const char* id, int& year, int& month, bool allowWholeYear, const Date& today) {
+    const int oldYear = year, oldMonth = month;
+    const float u = ImGui::GetFontSize();
+    const ImGuiStyle& style = ImGui::GetStyle();
+    if (!allowWholeYear && month == 0) month = today.month;
+    ImGui::PushID(id);
+
+    if (ImGui::ArrowButton("##prev", ImGuiDir_Left))
+        Utils::StepMonth(year, month, -1, Validation::kMinYear, Validation::kMaxYear);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip(month == 0 ? "Previous year" : "Previous month");
+    ImGui::SameLine(0, style.ItemInnerSpacing.x);
+
+    std::string label = (month >= 1 && month <= 12 ? std::string(kMonthNames[month - 1]) + " " : std::string("Year ")) +
+                        std::to_string(year);
+    ImGuiStorage* storage = ImGui::GetStateStorage();
+    const ImGuiID viewKey = ImGui::GetID("##viewYear");
+    if (ImGui::Button((label + "##period").c_str(), ImVec2(u * 9.5f, 0))) {
+        storage->SetInt(viewKey, year);
+        ImGui::OpenPopup("##months");
     }
-    return changed;
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Choose a month");
+    ImGui::SameLine(0, style.ItemInnerSpacing.x);
+
+    if (ImGui::ArrowButton("##next", ImGuiDir_Right))
+        Utils::StepMonth(year, month, +1, Validation::kMinYear, Validation::kMaxYear);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip(month == 0 ? "Next year" : "Next month");
+
+    if (ImGui::BeginPopup("##months")) {
+        int viewYear = Validation::ClampYear(storage->GetInt(viewKey, year));
+        const float cellW = u * 3.6f;
+        const float rowW = cellW * 4 + style.ItemSpacing.x * 3;
+        if (ImGui::ArrowButton("##prevYear", ImGuiDir_Left)) viewYear = Validation::ClampYear(viewYear - 1);
+        ImGui::SameLine();
+        std::string yearText = std::to_string(viewYear);
+        float textW = ImGui::CalcTextSize(yearText.c_str()).x;
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (rowW - ImGui::GetFrameHeight() * 2 - style.ItemSpacing.x * 2 - textW) / 2);
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted(yearText.c_str());
+        ImGui::SameLine(rowW - ImGui::GetFrameHeight() + style.WindowPadding.x);
+        if (ImGui::ArrowButton("##nextYear", ImGuiDir_Right)) viewYear = Validation::ClampYear(viewYear + 1);
+        storage->SetInt(viewKey, viewYear);
+
+        for (int m = 1; m <= 12; m++) {
+            if ((m - 1) % 4) ImGui::SameLine();
+            bool selected = viewYear == year && m == month;
+            if (ImGui::Selectable(kMonthShort[m - 1], selected, ImGuiSelectableFlags_None, ImVec2(cellW, 0))) {
+                year = viewYear;
+                month = m;
+            }
+        }
+        ImGui::Separator();
+        if (ImGui::Selectable("This month", false, ImGuiSelectableFlags_None, ImVec2(allowWholeYear ? rowW / 2 : rowW, 0))) {
+            year = today.year;
+            month = today.month;
+        }
+        if (allowWholeYear) {
+            ImGui::SameLine();
+            if (ImGui::Selectable(("Whole " + yearText).c_str(), month == 0 && viewYear == year)) {
+                year = viewYear;
+                month = 0;
+            }
+        }
+        ImGui::EndPopup();
+    }
+    ImGui::PopID();
+    return year != oldYear || month != oldMonth;
 }
 
 bool DateInput(const char* id, Date& date) {
@@ -159,6 +214,65 @@ bool CategoryInput(const char* label, std::string& category, const std::vector<s
     }
     ImGui::PopID();
     return changed;
+}
+
+static int AmountCharFilter(ImGuiInputTextCallbackData* data) {
+    ImWchar c = data->EventChar;
+    bool ok = (c >= '0' && c <= '9') || c == '.' || c == ',' || c == ' ' || c == '\'';
+    return ok ? 0 : 1;
+}
+
+bool AmountInput(const char* label, double& value, float width, const char* hint) {
+    static std::unordered_map<ImGuiID, std::string> typing;   // text of boxes being edited (or holding bad text)
+    const ImGuiID key = ImGui::GetID(label);
+    auto it = typing.find(key);
+    std::string text;
+    if (it != typing.end()) text = it->second;
+    else if (std::isfinite(value) && value != 0.0) text = MoneyUtil::ToDecimalString(MoneyUtil::FromMajor(value));
+
+    ImGui::SetNextItemWidth(width);
+    bool edited = ImGui::InputTextWithHint(label, hint, &text,
+                                           ImGuiInputTextFlags_AutoSelectAll | ImGuiInputTextFlags_CallbackCharFilter,
+                                           AmountCharFilter);
+    if (edited) {
+        Money m;
+        if (Utils::Trim(text).empty()) value = 0.0;
+        else if (text.size() <= 32 && MoneyUtil::ParseTypedAmount(text, m)) value = MoneyUtil::ToMajor(m);
+        else value = std::numeric_limits<double>::quiet_NaN();
+    }
+    if (ImGui::IsItemActive() || std::isnan(value)) typing[key] = text;
+    else typing.erase(key);
+    if (std::isnan(value) && !text.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ThemeManager::Tokens().warning);
+        ImGui::TextUnformatted("Type an amount like 1250.50");
+        ImGui::PopStyleColor();
+    }
+    return edited;
+}
+
+bool CommitAmountInput(const char* id, double modelValue, double& committed, float width, const char* hint) {
+    static std::unordered_map<ImGuiID, std::string> editing;
+    const ImGuiID key = ImGui::GetID(id);
+    auto it = editing.find(key);
+    std::string text;
+    if (it != editing.end()) text = it->second;
+    else if (std::isfinite(modelValue) && modelValue != 0.0) text = MoneyUtil::ToDecimalString(MoneyUtil::FromMajor(modelValue));
+
+    ImGui::SetNextItemWidth(width);
+    if (ImGui::InputTextWithHint(id, hint, &text, ImGuiInputTextFlags_AutoSelectAll | ImGuiInputTextFlags_CallbackCharFilter,
+                                 AmountCharFilter)) {
+        editing[key] = text;
+    }
+    if (ImGui::IsItemDeactivatedAfterEdit()) {
+        editing.erase(key);
+        Money m;
+        if (Utils::Trim(text).empty()) committed = 0.0;
+        else if (text.size() <= 32 && MoneyUtil::ParseTypedAmount(text, m)) committed = MoneyUtil::ToMajor(m);
+        else committed = std::numeric_limits<double>::quiet_NaN();
+        return true;
+    }
+    if (!ImGui::IsItemActive()) editing.erase(key);
+    return false;
 }
 
 bool CommitDoubleInput(const char* id, double modelValue, double& committed, float width, const char* format) {
